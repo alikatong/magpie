@@ -766,7 +766,7 @@ func (s *Server) streamTranslated(w http.ResponseWriter, r *http.Request, p prov
 					b := eventBytes(data)
 					tail.see(b)
 					found.see(actual, b)
-					if (charge := upstreamChargeUSD(b, actual, openRouter); charge != nil) {
+					if charge := upstreamChargeUSD(b, actual, openRouter); charge != nil {
 						billedUSD = charge
 					}
 					st := upstreamStop(b)

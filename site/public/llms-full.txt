@@ -12584,7 +12584,7 @@ Each of these switches stops part or all of it:
 
 - Settings → Privacy → Count me as a user off, or `"noStats": true` in `settings.json` stops the whole daily count.
 - `DO_NOT_TRACK=1` or `MAGPIE_NO_STATS=1` in magpie’s environment (any value but empty, `0` or `false`) stops the whole daily count, whatever the settings say.
-- Settings → Privacy → Share the agents, providers, models and plugins I use off, or `"noUsageStats": true` leaves out the `magpie uses` and `magpie partner` events, the counts in `magpie active`, the plugin report and the shared groups report; the id, version and system are still sent. Partner counts stop being kept too.
+- Settings → Privacy → Share the agents, providers, models and plugins I use off, or `"noUsageStats": true` leaves out the `magpie uses` events, the counts in `magpie active`, the plugin report and the shared groups report; the id, version and system are still sent.
 - Settings → About → Automatic updates off, or `"noAutoUpdate": true` stops magpie asking `usemagpie.ai` for a newer version by itself (it asks every 6 hours otherwise). This is not part of the count.
 
 A change in Settings takes effect at the next hourly look; no restart is needed. `settings.json` sits in magpie’s folder (see below):
@@ -12610,7 +12610,6 @@ The MCP servers magpie starts, or writes into an agent’s config, are asked not
 | `plugin-likes.json` | The plugins you liked in Discover |
 | `shared-groups.json` | The routing groups you shared (each one’s link, and the token that changes it), the ones you imported from a link and the version imported, and the shared groups you liked |
 | `shared-library.json` | The rules and sets of instructions you shared (each one’s link, and the token that changes it), the ones you imported from the markets and which shared item each came from, and the shared items you liked |
-| `partner-counts.json` (in the cache folder) | Partner counts not yet sent, at most 14 days |
 
 `install-id` and `stats-sent` are in magpie’s folder (`~/.config/magpie` on macOS and Linux, `%USERPROFILE%\.config\magpie` on Windows, `$XDG_CONFIG_HOME/magpie` when set, or the data folder of a portable magpie). If you delete `install-id`, the next send generates a new random id and counts you as a new user.
 

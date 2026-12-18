@@ -12921,7 +12921,7 @@ func (s *Server) translate(w http.ResponseWriter, r *http.Request, p provider.Pr
 		b := eventBytes(data)
 		tail.see(b)
 		found.see(actual, b)
-		if (charge := upstreamChargeUSD(b, actual, openRouter); charge != nil) {
+		if charge := upstreamChargeUSD(b, actual, openRouter); charge != nil {
 			billedUSD = charge
 		}
 		u.add(Usage{Upstream: upstreamOf(b), Tier: upstreamTier(b), searches: found.count()})
