@@ -180,7 +180,8 @@ func CheckQueue(limit, wait int) error {
 }
 
 // SetQueue sets how many requests may wait for each of the provider's keys
-// or accounts, and how long one waits, in seconds; 0 is no bound.
+// or accounts, and how long one waits, in seconds; 0 is no bound. A queue
+// set is one requests wait in again: NoQueue goes off.
 func SetQueue(id string, limit, wait int) error {
 	if err := CheckQueue(limit, wait); err != nil {
 		return err
@@ -189,7 +190,23 @@ func SetQueue(id string, limit, wait int) error {
 	if err != nil {
 		return err
 	}
-	p.QueueLimit, p.QueueWait = limit, wait
+	p.QueueLimit, p.QueueWait, p.NoQueue = limit, wait, false
+	return Save(*p)
+}
+
+// SetNoQueue has a request that finds every slot of the provider's key
+// or account taken turned away at once, to the next one or with a 429,
+// instead of waiting (on), or wait again as its queue says (off). The
+// queue's length and wait are kept.
+func SetNoQueue(id string, on bool) error {
+	p, err := Find(id)
+	if err != nil {
+		return err
+	}
+	if p.NoQueue == on {
+		return nil
+	}
+	p.NoQueue = on
 	return Save(*p)
 }
 
@@ -252,6 +269,23 @@ func normalMaxImages(m map[string]int) map[string]int {
 	return out
 }
 
+// ImageSideLeast and ImageSideMost bound Provider.ImageSide: under the
+// least an image says nothing a model can read, and past the most no
+// vendor reads it larger.
+const (
+	ImageSideLeast = 256
+	ImageSideMost  = 8192
+)
+
+// NormalImageSide is an ImageSide as saved: 0 or less is none, the rest
+// held to ImageSideLeast..ImageSideMost.
+func NormalImageSide(n int) int {
+	if n <= 0 {
+		return 0
+	}
+	return min(max(n, ImageSideLeast), ImageSideMost)
+}
+
 // ImageCapOf is the most images one request to model may carry, as the
 // user set it on p: the model's own, else the one for all its models, 0
 // for none.
@@ -274,6 +308,31 @@ func (p Provider) RPMLimit() int {
 		}
 	}
 	return min(max(n, 0), MaxRPMLimit)
+}
+
+// MaxSessionsLimit bounds a limit on conversations at once.
+const MaxSessionsLimit = 1000
+
+// SessionLimit is how many conversations each of its keys or accounts
+// serves at once, 0 for no limit: the provider's MaxSessions, read from
+// providers.json for an account made afresh, as RPMLimit reads its.
+func (p Provider) SessionLimit() int {
+	n := p.MaxSessions
+	if n == 0 && p.Account != nil {
+		if s, ok := storedPicks(p.ID); ok {
+			n = s.MaxSessions
+		}
+	}
+	return min(max(n, 0), MaxSessionsLimit)
+}
+
+// CheckSessions says what is wrong with a limit on conversations at once,
+// nil when nothing is.
+func CheckSessions(n int) error {
+	if n < 0 || n > MaxSessionsLimit {
+		return fmt.Errorf("a limit on conversations at once is from 0 (none) to %d, not %d", MaxSessionsLimit, n)
+	}
+	return nil
 }
 
 // CheckRPM says what is wrong with a limit on requests a minute, nil when
@@ -450,5 +509,34 @@ func SetRPM(id string, n int) error {
 		return err
 	}
 	p.MaxRPM = n
+	return Save(*p)
+}
+
+// SetSessions sets how many conversations each of the provider's keys or
+// accounts may serve at once, 0 for no limit.
+func SetSessions(id string, n int) error {
+	if err := CheckSessions(n); err != nil {
+		return err
+	}
+	p, err := Find(id)
+	if err != nil {
+		return err
+	}
+	p.MaxSessions = n
+	return Save(*p)
+}
+
+// SetFirstToken sets how many seconds each of a provider's streamed
+// replies may take to begin before its next key or account is asked, 0
+// for none of its own (GoForceX on X).
+func SetFirstToken(id string, n int) error {
+	if n < 0 || n > FirstTokenLongest {
+		return fmt.Errorf("a first token's wait is from 0 (none of its own) to %d seconds, not %d", FirstTokenLongest, n)
+	}
+	p, err := Find(id)
+	if err != nil {
+		return err
+	}
+	p.FirstToken = n
 	return Save(*p)
 }

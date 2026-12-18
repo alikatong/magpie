@@ -61,6 +61,14 @@ type liveFile struct {
 	// the list each time cost 2,500 models' /v1/models seconds (K.Liu on
 	// Discord)
 	byID map[string][]Model
+	// chat is Chat(Models), made once a read, for the readers that only
+	// read it (LiveShared): Models itself, clipped, when no model of the
+	// list is left out, so a list with none to leave out holds nothing
+	// more
+	chat []Model
+	// drawers is the models that make images, made once a read
+	// (LiveDrawersShared)
+	drawers []Model
 	// key names what the file holds but for when it was fetched (LiveKey)
 	key string
 }
@@ -74,15 +82,24 @@ func readLive(provider string) (liveFile, error) {
 		f.key = liveKey(b, f.Since != nil)
 		// a list saved before Unique was: each model once from its first
 		// read, not from its next fetch
-		f.Models = Unique(f.Models)
+		f.Models = fitted(Unique(f.Models))
 		mendKinds(f.Models, f.Base)
 		for b, side := range f.Sides {
-			f.Sides[b] = Unique(side)
+			f.Sides[b] = fitted(Unique(side))
 			mendKinds(f.Sides[b], f.Base)
 		}
-		f.byID = map[string][]Model{}
-		for _, m := range Chat(f.Models) {
-			f.byID[m.ID] = append(f.byID[m.ID], m)
+		f.chat = chatOf(f.Models)
+		f.drawers = keptWhere(f.Models, func(m *Model) bool { return m.Draws })
+		// each id's models are its place in chat, not a copy of it: the
+		// copies were a third model list held for every list read
+		f.byID = make(map[string][]Model, len(f.chat))
+		for i := range f.chat {
+			id := f.chat[i].ID
+			if had, ok := f.byID[id]; ok {
+				f.byID[id] = append(had, f.chat[i])
+				continue
+			}
+			f.byID[id] = f.chat[i : i+1 : i+1]
 		}
 		return f, nil
 	})
@@ -181,6 +198,16 @@ func LiveByIDShared(provider, model string) []Model {
 	return slices.Clip(f.byID[model])
 }
 
+// LiveByIDs is LiveByIDShared for many models of one provider: its list
+// read once, not for each model asked about. Only for reading.
+func LiveByIDs(provider string) map[string][]Model {
+	f, err := readLive(provider)
+	if err != nil {
+		return nil
+	}
+	return f.byID
+}
+
 // LiveListed is whether Live lists any model, without the list copied.
 func LiveListed(provider string) bool {
 	f, err := readLive(provider)
@@ -194,11 +221,22 @@ func Live(provider string) (models []Model, fetched time.Time, ok bool) {
 	if err != nil {
 		return nil, time.Time{}, false
 	}
-	ms := Chat(f.Models)
-	if len(ms) == 0 {
+	if len(f.chat) == 0 {
 		return nil, time.Time{}, false
 	}
-	return ms, f.Fetched, true
+	return slices.Clone(f.chat), f.Fetched, true
+}
+
+// LiveShared is Live without the copy, for a caller that only reads it:
+// the list read, shared by every caller until the file changes. A
+// provider's models were built from a copy of its whole fetched list
+// each time, ~5 MB of what a working magpie allocated in two minutes.
+func LiveShared(provider string) (models []Model, fetched time.Time, ok bool) {
+	f, err := readLive(provider)
+	if err != nil || len(f.chat) == 0 {
+		return nil, time.Time{}, false
+	}
+	return f.chat, f.Fetched, true
 }
 
 // LiveAll is the whole model list last fetched from the provider, the
@@ -229,17 +267,18 @@ func LiveSplit(provider string) (sides map[string][]Model, all []Model, ok bool)
 // LiveDrawers are the models in the provider's fetched list that make
 // images, in the list's order.
 func LiveDrawers(provider string) []Model {
+	return slices.Clone(LiveDrawersShared(provider))
+}
+
+// LiveDrawersShared is LiveDrawers as read once and shared, read only:
+// the Routing page and each Providers poll copied the image models out
+// one by one for every provider, to copy them again.
+func LiveDrawersShared(provider string) []Model {
 	f, err := readLive(provider)
 	if err != nil {
 		return nil
 	}
-	var out []Model
-	for _, m := range f.Models {
-		if m.Draws {
-			out = append(out, m)
-		}
-	}
-	return out
+	return f.drawers
 }
 
 // LiveVideomakers are the models in the provider's fetched list that make
@@ -283,6 +322,24 @@ func LiveKinded(provider string) bool {
 	return err == nil && f.Kinded
 }
 
+// LiveOutdated is whether the provider's fetched list was saved under
+// rules older than the fetch's now, and is fetched again once: a list
+// saved before lists kept the models made for other APIs (LiveKinded),
+// or a Jina AI list saved with the ids its API doesn't take
+// ("jina-ai/jina-embeddings-v3"), its jina-clip and jina-colbert models
+// among the chat models (fenglian980510 on X). A list that can't be read
+// is fetched again too.
+func LiveOutdated(provider string) bool {
+	f, err := readLive(provider)
+	if err != nil || !f.Kinded {
+		return true
+	}
+	if !JinaAPI(f.Base) {
+		return false
+	}
+	return slices.ContainsFunc(f.Models, func(m Model) bool { return strings.HasPrefix(m.ID, "jina-ai/") })
+}
+
 // Chat is ms without the models that draw, make videos or are made for
 // another API (Model.Serves).
 func Chat(ms []Model) []Model {
@@ -292,6 +349,49 @@ func Chat(ms []Model) []Model {
 			out = append(out, m)
 		}
 	}
+	return out
+}
+
+// chatOf is Chat(ms), clipped so an append to it copies it, never writes
+// into the room Chat leaves; ms itself when it has no model to leave out.
+func chatOf(ms []Model) []Model {
+	if !slices.ContainsFunc(ms, func(m Model) bool { return m.Draws || m.Films || m.Serves != "" }) {
+		return slices.Clip(ms)
+	}
+	return keptWhere(ms, func(m *Model) bool { return !m.Draws && !m.Films && m.Serves == "" })
+}
+
+// keptWhere is the models of ms that keep says to, in a slice of just
+// their number: Chat's room for every model of the list, and an append's
+// doubling, were kept with each list read for as long as it was.
+func keptWhere(ms []Model, keep func(*Model) bool) []Model {
+	n := 0
+	for i := range ms {
+		if keep(&ms[i]) {
+			n++
+		}
+	}
+	if n == 0 {
+		return nil
+	}
+	out := make([]Model, 0, n)
+	for i := range ms {
+		if keep(&ms[i]) {
+			out = append(out, ms[i])
+		}
+	}
+	return out
+}
+
+// fitted is ms in a slice of just its length: what json.Unmarshal leaves
+// is grown by doubling, up to twice the list, and a read list is kept
+// until its file changes.
+func fitted(ms []Model) []Model {
+	if cap(ms)-len(ms) <= len(ms)/16 {
+		return slices.Clip(ms)
+	}
+	out := make([]Model, len(ms))
+	copy(out, ms)
 	return out
 }
 
@@ -352,6 +452,12 @@ func Unique(ms []Model) []Model {
 		}
 		if len(k.Via) == 0 {
 			k.Via = m.Via
+		}
+		if k.Local == "" {
+			k.Local = m.Local
+		}
+		if !k.CardsTold {
+			k.Cards, k.CardsTold = m.Cards, m.CardsTold
 		}
 		if k.Prefers == "" {
 			k.Prefers = m.Prefers
@@ -423,6 +529,35 @@ func LiveNewest(provider string) time.Time {
 		}
 	}
 	return newest
+}
+
+// LiveRecent is which models of provider's list were first in it within d
+// before now, other than those of its first save: models its vendor
+// listed lately, which the editor marks new where it has no record yet of
+// what the user has seen there (canlee886 on X: a model a background
+// fetch brought sat unseen under Picked only). A list saved before each
+// model's time was kept has none.
+func LiveRecent(provider string, d time.Duration, now time.Time) map[string]bool {
+	f, err := readLive(provider)
+	if err != nil || len(f.Since) == 0 {
+		return nil
+	}
+	first := now
+	for _, t := range f.Since {
+		if t.Before(first) {
+			first = t
+		}
+	}
+	var out map[string]bool
+	for id, t := range f.Since {
+		if t.After(first) && now.Sub(t) < d {
+			if out == nil {
+				out = map[string]bool{}
+			}
+			out[id] = true
+		}
+	}
+	return out
 }
 
 // SaveLiveSides is SaveLive, keeping what each endpoint answered with beside
@@ -963,11 +1098,21 @@ func fetchPage(ctx context.Context, url, key string, anthropic bool, headers map
 	// Anthropic's and OpenAI's /v1/models both page with has_more and
 	// last_id.
 	var out []Model
-	vercel, together := VercelGateway(url), TogetherAPI(url)
+	vercel, together, jina := VercelGateway(url), TogetherAPI(url), JinaAPI(url)
 	for i, r := range rows {
 		id := r.ID
 		if id == "" {
 			id = r.Name
+		}
+		// Jina AI's list names each model "jina-ai/<model>", the shape
+		// OpenRouter asks of the providers it lists, but its API takes
+		// "<model>" alone: every request schema in its OpenAPI spec
+		// (api.jina.ai/openapi.json) picks its shape by a bare id
+		// ("jina-embeddings-v3", "jina-reranker-v3", "jina-ocr-v1"). So
+		// the model is the id its API and docs use, the one a request
+		// goes on with (fenglian980510 on X)
+		if jina {
+			id = strings.TrimPrefix(id, "jina-ai/")
 		}
 		var codex json.RawMessage
 		if i < len(raws) && CodexEntry(raws[i]) {
@@ -986,12 +1131,24 @@ func fetchPage(ctx context.Context, url, key string, anthropic bool, headers map
 		// Another magpie's list is already what its user exposed. Keep
 		// its retrieval models too; a vendor's general list still leaves
 		// out models agents can't chat with.
-		decision := r.Kind == "decision"
+		modelType, _ := r.Type.(string)
+		decision := r.Kind == "decision" || strings.EqualFold(modelType, "decision")
 		ins, outs := Kinds(r.Modalities.Input), Kinds(r.Modalities.Output)
 		if ins == nil && outs == nil {
 			// Volcengine Ark's names: {"input_modalities": […],
 			// "output_modalities": ["video"]}
 			ins, outs = Kinds(r.Modalities.InputModalities), Kinds(r.Modalities.OutputModalities)
+		}
+		if ins == nil && outs == nil && (r.Inputs != nil || r.Outputs != nil) {
+			// the same names at the row's top level, the shape OpenRouter
+			// asks of a provider's list (Jina AI's): "output_modalities":
+			// ["embeddings"] for an embedding model
+			ins, outs = Kinds(strs(r.Inputs)), Kinds(strs(r.Outputs))
+		}
+		if ins == nil && r.Modalities.Flat != nil {
+			// a flat "modalities": ["text", "image"] array, where no input
+			// list was named separately
+			ins = Kinds(r.Modalities.Flat)
 		}
 		// a model the list says makes videos: another magpie's kind, or,
 		// where the list marks no kind, Ark's domain "VideoGeneration" or
@@ -1029,14 +1186,29 @@ func fetchPage(ctx context.Context, url, key string, anthropic bool, headers map
 		// togethercomputer/m2-bert-80M-32k-retrieval, its reranker
 		// Salesforce/Llama-Rank-V1. Another list's row that says
 		// "embedding" or "rerank" means the same
-		switch strings.ToLower(r.Type) {
+		// a model whose only output is embeddings (Jina's jina-clip-v2 and
+		// jina-colbert-v2, whose ids don't say so) is one for that API
+		if serves == "" && !drawer && !films && !decision && headers["X-Magpie-Drawers"] == "" && !slices.Contains(outs, "text") &&
+			(slices.Contains(outs, "embeddings") || slices.Contains(outs, "embedding")) {
+			serves = ServesEmbedding
+		}
+		// another magpie's row marked for one of those APIs
+		// (provider.ServingHeader): its TTS and ASR models, which no id
+		// rule here may know (Hank on Discord), as it serves them
+		if headers["X-Magpie-Drawers"] != "" {
+			switch r.Kind {
+			case ServesEmbedding, ServesRerank, ServesSpeech, ServesTranscription:
+				drawer, films, serves = false, false, r.Kind
+			}
+		}
+		switch strings.ToLower(modelType) {
 		case "embedding", "embeddings":
 			drawer, films, serves = false, false, ServesEmbedding
 		case "rerank", "reranking":
 			drawer, films, serves = false, false, ServesRerank
 		}
 		if together {
-			switch r.Type {
+			switch modelType {
 			case "moderation":
 				continue
 			case "image":
@@ -1053,8 +1225,10 @@ func fetchPage(ctx context.Context, url, key string, anthropic bool, headers map
 			if strings.HasSuffix(id, "-batch") {
 				continue
 			}
-			switch r.Type {
-			case "evaluation", "realtime":
+			switch modelType {
+			case "evaluation":
+				decision, drawer, films, serves = true, false, false, ""
+			case "realtime":
 				continue
 			case "image":
 				drawer, films, serves = true, false, ""
@@ -1107,6 +1281,9 @@ func fetchPage(ctx context.Context, url, key string, anthropic bool, headers map
 			m.Output = int(n)
 		}
 		m.Efforts = levelsOf(r.Levels)
+		if SyntheticAPI(url) {
+			syntheticFacts(&m, r)
+		}
 		if r.WebSearch == "native" || r.WebSearch == "magpie" {
 			m.WebSearch = r.WebSearch
 		}
@@ -1120,9 +1297,22 @@ func fetchPage(ctx context.Context, url, key string, anthropic bool, headers map
 		}
 		if codex != nil {
 			codexFacts(&m, r, codex)
+		} else if n, ok := r.MaxWindow.(float64); ok && headers["X-Magpie-Drawers"] != "" && m.Context > 0 && int(n) > m.Context {
+			// another magpie's word on the most its model may be raised
+			// to above context_length (Copilot's tiered windows, #7296)
+			m.MaxContext = int(n)
 		}
 		kimiFacts(&m, r)
+		if images, ok := r.SupportsImages.(bool); ok && m.ImageInput == nil {
+			m.ImageInput, m.Images = &images, images
+		}
+		m.Free = m.Free || goFree(r.Go)
 		m.Via = slices.Clip(r.Via)
+		m.Local = localLogo(r.Local)
+		m.PickedOnly = r.PickedOnly && (drawer || films)
+		if r.Cards != nil {
+			m.Cards, m.CardsTold = cardPaths(r.Cards), true
+		}
 		if p := EndpointAPIs([]string{r.Prefers}); len(p) == 1 {
 			m.Prefers = p[0]
 		}
@@ -1158,17 +1348,51 @@ func errorMessage(b []byte) string {
 	return msg
 }
 
+// liveModalities decodes a vendor row's modalities whether it is an object
+// (OpenCode/models.dev or Volcengine Ark), a flat string list, or an
+// unexpected JSON value that should be ignored rather than failing the list.
+type liveModalities struct {
+	Input            []string
+	Output           []string
+	InputModalities  []string
+	OutputModalities []string
+	Flat             []string
+}
+
+func (m *liveModalities) UnmarshalJSON(data []byte) error {
+	*m = liveModalities{}
+	var obj struct {
+		Input            []string `json:"input"`
+		Output           []string `json:"output"`
+		InputModalities  []string `json:"input_modalities"`
+		OutputModalities []string `json:"output_modalities"`
+	}
+	if json.Unmarshal(data, &obj) == nil {
+		m.Input = obj.Input
+		m.Output = obj.Output
+		m.InputModalities = obj.InputModalities
+		m.OutputModalities = obj.OutputModalities
+		return nil
+	}
+	var flat []string
+	if json.Unmarshal(data, &flat) == nil {
+		m.Flat = flat
+		return nil
+	}
+	return nil
+}
+
 type liveModel struct {
 	ID          string `json:"id"`
 	Name        string `json:"name"`
 	DisplayName string `json:"display_name"`
-	Modalities  struct {
-		Input  []string `json:"input"`
-		Output []string `json:"output"`
-		// Volcengine Ark's
-		InputModalities  []string `json:"input_modalities"`
-		OutputModalities []string `json:"output_modalities"`
-	} `json:"modalities"`
+	// object ({"input":[…],"output":[…]} or Volcengine Ark's
+	// {"input_modalities":[…],"output_modalities":[…]}), or a flat string
+	// array (["text","image"]); any odd value mustn't lose the whole list
+	Modalities liveModalities `json:"modalities"`
+	// a boolean image input flag (WorkBuddy2API Panel's list has it),
+	// read only when no input kinds were listed
+	SupportsImages any `json:"supports_images"`
 	// what Volcengine Ark's list says a model is for: "LLM",
 	// "VideoGeneration", "ImageGeneration"…
 	Domain string `json:"domain"`
@@ -1192,8 +1416,12 @@ type liveModel struct {
 	Label string `json:"magpie_label"`
 	// the provider serving the model there, the first in a chain of
 	// magpies (Model.By)
-	By   string `json:"magpie_by"`
-	Kind string `json:"kind"`
+	By string `json:"magpie_by"`
+	// the logo of the server on one of that magpie's user's computers
+	// that runs the model there (Model.Local); any, as an odd value
+	// mustn't lose the whole list
+	Local any    `json:"magpie_local"`
+	Kind  string `json:"kind"`
 	// how another magpie searches the web for the model: "native" or
 	// "magpie" (Model.WebSearch)
 	WebSearch string `json:"web_search"`
@@ -1209,6 +1437,12 @@ type liveModel struct {
 	// the magpies another magpie's model passes through to its vendor,
 	// itself last (magpie_via.go)
 	Via []string `json:"magpie_via"`
+	// an image or video model another magpie's Automatic never picks
+	// (Model.PickedOnly)
+	PickedOnly bool `json:"magpie_picked_only"`
+	// the provider paths there of a routing group's members (Model.Cards);
+	// nil when that magpie didn't say
+	Cards []string `json:"magpie_cards"`
 	// the path another magpie asks the model on best (magpie_prefers): its
 	// provider's own best API for it, or a routing group's
 	// (provider.PreferredEndpoint), which native_endpoints, in the order
@@ -1220,8 +1454,9 @@ type liveModel struct {
 	// what Vercel's AI Gateway says a model is: "language", "image",
 	// "video", "embedding", "reranking", "speech", "transcription",
 	// "realtime" or "evaluation" (read for its list alone; Anthropic's
-	// rows say "model")
-	Type string `json:"type"`
+	// rows say "model"). any, as a vendor's non-string value (e.g. a
+	// numeric enum, #10273) mustn't lose the whole list
+	Type any `json:"type"`
 	// a Codex catalog entry's (CodexEntry): its id, its window and the
 	// most it may be raised to, and what it takes. any, as an odd value
 	// mustn't lose the whole list
@@ -1229,6 +1464,10 @@ type liveModel struct {
 	Window    any    `json:"context_window"`
 	MaxWindow any    `json:"max_context_window"`
 	Inputs    any    `json:"input_modalities"`
+	// what a model gives, at the row's top level: OpenRouter's shape for
+	// a provider's list (Jina AI's), ["embeddings"] for an embedding
+	// model. any, as an odd value mustn't lose the whole list
+	Outputs any `json:"output_modalities"`
 	// what Kimi Code's list (/coding/v1/models) says of a model's
 	// thinking and tools, flat and nested: supports_thinking_type
 	// "only" is a model that always thinks, supports_dynamic_tools one
@@ -1240,6 +1479,45 @@ type liveModel struct {
 	ThinkEfforts any `json:"think_efforts"`
 	Reasoning    any `json:"reasoning"`
 	Tools        any `json:"tools"`
+	// Synthetic's own list names its reasoning levels and reply limit
+	// differently; any, so an odd value leaves the older fields usable.
+	ReasoningParameters any `json:"reasoning_parameters"`
+	SupportedFeatures   any `json:"supported_features"`
+	OutputLength        any `json:"max_output_length"`
+	// what OpenCode Go's list (/zen/go/v1/models) says of a model on its
+	// plans: monthly_usage, the requests each plan's month holds, is null
+	// on a model its windows don't count, one of its free ones (beam-free,
+	// hy4-flash-free), which Go serves with every window used up (#7496).
+	// Raw, as an odd value mustn't lose the whole list
+	Go json.RawMessage `json:"go"`
+}
+
+// localLogo is a list's magpie_local as kept: a logo's name ("ollama",
+// "mlx-serve"), or "generic" for a value that says a server of the user's
+// runs the model but names no logo this magpie can draw by; "" when the
+// list says none.
+func localLogo(v any) string {
+	s, _ := v.(string)
+	if s = strings.TrimSpace(s); s == "" {
+		return ""
+	}
+	if len(s) > 48 || strings.Trim(s, "abcdefghijklmnopqrstuvwxyz0123456789-") != "" {
+		return "generic"
+	}
+	return s
+}
+
+// goFree says OpenCode Go's word on a model (liveModel's Go) is that its
+// plan's windows don't count it: a monthly_usage that is null, not left
+// out. An object Go fills in per plan, or anything else, is a model that
+// draws on them.
+func goFree(raw json.RawMessage) bool {
+	var g map[string]json.RawMessage
+	if json.Unmarshal(raw, &g) != nil {
+		return false
+	}
+	u, ok := g["monthly_usage"]
+	return ok && string(bytes.TrimSpace(u)) == "null"
 }
 
 // kimiFacts reads what Kimi Code's model list says of a model's thinking
@@ -1374,31 +1652,40 @@ func targetAPIs(target string) []string {
 // Decorate fills in names and reasoning levels for live models from the
 // catalog's entry for the same id, keeping the live order.
 func Decorate(live []Model, known []Model) []Model {
-	byID := make(map[string]Model, len(known))
-	var bySame map[string]Model
-	for _, m := range known {
-		byID[m.ID] = m
+	// known's models by index, not copied whole into the maps: each list
+	// of hundreds copied every model twice, 640 MB of what a live magpie
+	// allocated in two hours
+	byID := make(map[string]int32, len(known))
+	var bySame map[string]int32
+	for i, m := range known {
+		byID[m.ID] = int32(i)
+	}
+	find := func(ix map[string]int32, id string) (Model, bool) {
+		if i, ok := ix[id]; ok {
+			return known[i], true
+		}
+		return Model{}, false
 	}
 	out := make([]Model, 0, len(live))
 	fallback := make([]string, len(live))
 	for i, m := range live {
-		k, ok := byID[m.ID]
+		k, ok := find(byID, m.ID)
 		if i := strings.LastIndexByte(m.ID, '/'); !ok && i >= 0 {
-			k, ok = byID[m.ID[i+1:]] // a gateway's "deepseek/deepseek-chat"
+			k, ok = find(byID, m.ID[i+1:]) // a gateway's "deepseek/deepseek-chat"
 		}
 		if !ok && len(known) > 0 {
 			// the same model under another spelling (SameModel): Ark's
 			// list says glm-5-3-flash-260828 where its plan's catalog
 			// says glm-5.3-flash. Of several, the first known.
 			if bySame == nil {
-				bySame = make(map[string]Model, len(known))
-				for _, x := range known {
+				bySame = make(map[string]int32, len(known))
+				for j, x := range known {
 					if _, dup := bySame[SameModel(x.ID)]; !dup {
-						bySame[SameModel(x.ID)] = x
+						bySame[SameModel(x.ID)] = int32(j)
 					}
 				}
 			}
-			k, ok = bySame[SameModel(m.ID)]
+			k, ok = find(bySame, SameModel(m.ID))
 		}
 		if ok {
 			if m.Name == "" || m.Name == m.ID {
@@ -1426,7 +1713,7 @@ func Decorate(live []Model, known []Model) []Model {
 		}
 		out = append(out, m)
 	}
-	fillNames(out, fallback)
+	fillNames(out, fallback, false)
 	return out
 }
 
@@ -1457,6 +1744,29 @@ func (p Price) sane() bool {
 func TogetherAPI(u string) bool {
 	x, err := url.Parse(strings.TrimSpace(u))
 	return err == nil && strings.EqualFold(x.Hostname(), "api.together.xyz")
+}
+
+// JinaAPI reports whether u is at Jina AI's API (api.jina.ai), whose
+// model list names a model by an id its API doesn't take (fetchPage).
+func JinaAPI(u string) bool {
+	x, err := url.Parse(strings.TrimSpace(u))
+	return err == nil && strings.EqualFold(x.Hostname(), "api.jina.ai")
+}
+
+// strs is the strings of v, a JSON array read as any; nil for anything
+// else.
+func strs(v any) []string {
+	xs, ok := v.([]any)
+	if !ok {
+		return nil
+	}
+	out := []string{}
+	for _, x := range xs {
+		if s, ok := x.(string); ok {
+			out = append(out, s)
+		}
+	}
+	return out
 }
 
 // VercelGateway reports whether u is at Vercel's AI Gateway

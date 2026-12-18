@@ -219,10 +219,10 @@ func systemBypassed(host string, bypass []string) bool {
 }
 
 // proxyProbe says whether a request for base sent through proxy is answered
-// by magpie: its gateway's GET / names it. A proxy's own 502, or anything
-// else that isn't magpie, is not. A socks proxy is asked as Codex asks it:
-// as an HTTP one at the same address, since its reqwest has no SOCKS. A var
-// for tests.
+// by this magpie: its gateway's GET / names it and proves it is this one
+// (answersAsMagpie). A proxy's own 502, or anything else, is not. A socks
+// proxy is asked as Codex asks it: as an HTTP one at the same address,
+// since its reqwest has no SOCKS. A var for tests.
 var proxyProbe = realProxyProbe
 
 func realProxyProbe(base, proxy string) bool {
@@ -234,11 +234,12 @@ func realProxyProbe(base, proxy string) bool {
 		p.Scheme = "http"
 	}
 	c := &http.Client{Timeout: 3 * time.Second, Transport: &http.Transport{Proxy: http.ProxyURL(p)}}
-	res, err := c.Get(strings.TrimSuffix(base, "/") + "/")
+	u, nonce := selfAsk(base)
+	res, err := c.Get(u)
 	if err != nil {
 		return false
 	}
-	return answersAsMagpie(res)
+	return answersAsMagpie(res, nonce)
 }
 
 // codexThroughProxy says whether Codex, configured by cfg, gets to the
@@ -269,4 +270,19 @@ func codexProxiedDetail(base, proxy, from string) string {
 		d += "or add export NO_PROXY=127.0.0.1 to your shell profile (~/.zshrc): Codex in a terminal and the ChatGPT app's Codex both read it, "
 	}
 	return d + "then quit and reopen Codex. Until then, Disconnect from magpie puts Codex's config back as it was."
+}
+
+// unseenProxyDetail says what answered the agent's request for to in
+// magpie's place, with status at at, when magpie can't tell which proxy
+// it is: one set in the terminal the agent runs in, which magpie doesn't
+// see, or one the system's own probe found passing requests on.
+func unseenProxyDetail(name, to, status string, at time.Time, windows bool) string {
+	d := name + "'s request to magpie (" + strings.TrimPrefix(to, "http://") + ") at " + at.Format("15:04") + " was answered with " + status + " by something other than magpie: magpie never got it, so restarting " + name + " won't help. " +
+		"Most likely a proxy " + name + " sends it through answered: HTTP_PROXY, HTTPS_PROXY or ALL_PROXY where it runs, "
+	if windows {
+		d += "or Windows' proxy settings. Add 127.0.0.1 to NO_PROXY where that proxy is set, or to \"Don't use the proxy server for addresses beginning with\" in Windows' proxy settings (127.* there is not enough for " + name + "), "
+	} else {
+		d += "or the system's proxy settings. Add 127.0.0.1 to NO_PROXY where that proxy is set (export NO_PROXY=127.0.0.1 in your shell profile, such as ~/.zshrc), "
+	}
+	return d + "or have the proxy send 127.0.0.1 direct (a DIRECT rule for 127.0.0.0/8, or rule mode rather than global), then quit and reopen " + name + ". Until then, Disconnect from magpie puts " + name + "'s config back as it was."
 }

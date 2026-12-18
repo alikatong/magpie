@@ -82,6 +82,11 @@ func keyLimited(next http.Handler) http.Handler {
 			r.Body, r.ContentLength = io.NopCloser(bytes.NewReader(b)), int64(len(b))
 			size, model = int64(len(b)), budget.ModelOf(b)
 		}
+		// a Gemini call names its model in its path, not its body: held
+		// at that model's price, and to a limit of it (#8933)
+		if m, ok := geminiPathModel(r.URL.Path); ok && model == "" {
+			model = m
+		}
 		now := limitClock()
 		if scoped {
 			// before the request's own reservation, which would count it
@@ -150,6 +155,21 @@ func reserveFor(who access.Identity, size int64, model string, now time.Time) (r
 	return release, nil
 }
 
+// geminiPathModel is the model of a call to /v1beta/models/{model}:{method},
+// as gemini reads it: up to the last colon, since a model's id may hold one
+// (an ollama tag) and a method never does.
+func geminiPathModel(path string) (string, bool) {
+	call, ok := strings.CutPrefix(path, "/v1beta/models/")
+	if !ok {
+		return "", false
+	}
+	i := strings.LastIndex(call, ":")
+	if i <= 0 {
+		return "", false
+	}
+	return call[:i], true
+}
+
 // protoOfPath is the API a path is of, for an error said its way.
 func protoOfPath(path string) provider.Protocol {
 	switch {
@@ -178,10 +198,14 @@ func protoOfPath(path string) provider.Protocol {
 // (scopeQuotas). An account is not named: a key its owner tells no quota
 // is told no account either. A key held to nothing has none of these.
 // "mcp" is the MCP servers and tools a key may use, when its owner chose
-// some.
+// some. "full" says the caller may use all of this magpie (fullCaller).
 func (s *Server) keyLimit(w http.ResponseWriter, r *http.Request) {
-	who := access.Caller(r.Context())
+	// the key's own hold, not its agent's choice of account (#8635)
+	who := access.Caller(r.Context()).BeforeAgent()
 	out := map[string]any{"limited": false, "key": who.KeyName}
+	if fullCaller(r, who) {
+		out["full"] = true
+	}
 	if heldKey(who) {
 		var heldTo []string
 		if who.Limited() {
@@ -198,14 +222,7 @@ func (s *Server) keyLimit(w http.ResponseWriter, r *http.Request) {
 			out["models"] = who.Models
 		}
 		if who.Quotas {
-			ps := []string{}
-			for id, every := range newQuotaScope(who, provider.Catalog()).every {
-				if every {
-					ps = append(ps, id)
-				}
-			}
-			slices.Sort(ps)
-			out["quotaProviders"] = ps
+			out["quotaProviders"] = newQuotaScope(who, provider.Catalog()).providers()
 		}
 	}
 	// an issued key is held to the limits of the key it was issued under
@@ -221,12 +238,27 @@ func (s *Server) keyLimit(w http.ResponseWriter, r *http.Request) {
 		out["expires"] = who.Expires
 	}
 	// "maxConcurrency", how many of its requests may be in flight at once
-	// (key_slots.go), and its issuer's
+	// (key_slots.go), and its issuer's; "noQueue" when one past it is
+	// turned away at once rather than wait
 	if who.KeyID != "" && who.MaxConcurrency > 0 {
 		out["maxConcurrency"] = who.MaxConcurrency
+		if who.NoQueue {
+			out["noQueue"] = true
+		}
 	}
 	if who.KeyID != "" && who.Issuer != nil && who.Issuer.MaxConcurrency > 0 {
 		out["issuerMaxConcurrency"] = who.Issuer.MaxConcurrency
+		if who.Issuer.NoQueue {
+			out["issuerNoQueue"] = true
+		}
+	}
+	// "maxSessions", how many of its conversations may be active at once
+	// (session_cap.go), and its issuer's
+	if who.KeyID != "" && who.MaxSessions > 0 {
+		out["maxSessions"] = who.MaxSessions
+	}
+	if who.KeyID != "" && who.Issuer != nil && who.Issuer.MaxSessions > 0 {
+		out["issuerMaxSessions"] = who.Issuer.MaxSessions
 	}
 	if who.KeyID == "" || len(who.Limits()) == 0 {
 		writeJSON(w, 200, out)
@@ -235,4 +267,20 @@ func (s *Server) keyLimit(w http.ResponseWriter, r *http.Request) {
 	all := budget.All(access.Key{ID: who.KeyID, Name: who.KeyName, Limit: who.Limit, More: who.More}, limitClock())
 	out["limited"], out["limit"], out["limits"] = true, budget.Binding(all), all
 	writeJSON(w, 200, out)
+}
+
+// fullCaller: the caller may use all of this magpie, as its owner does:
+// this computer with no key, or a key held to no budget, model, account
+// or MCP server, neither read-only nor the Magpie Browser extension's,
+// not issued under another, never expiring and with no cap on requests or
+// conversations at once, while magpie is shared. Another magpie adding this one as its
+// Remote magpie with such a key takes its MCP servers, skills and prompts
+// too (library.AddedRemote; starballl on X: a hub's, set up once there);
+// a key held to anything was made to give someone a part, and is not.
+func fullCaller(r *http.Request, who access.Identity) bool {
+	if who.KeyID == "" {
+		return local(r)
+	}
+	return (local(r) || sharedWith(r)) && !heldKey(who) && len(who.MCP) == 0 && !who.ReadOnly && !who.Browser &&
+		who.Issuer == nil && who.Expires.IsZero() && who.MaxConcurrency == 0 && who.MaxSessions == 0
 }

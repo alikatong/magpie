@@ -129,12 +129,21 @@ func (s *Server) heldReport(u *unroutedHold, held time.Duration, status int, who
 	fmt.Fprintf(&b, "agent: %s\n", who)
 	fmt.Fprintf(&b, "held: %s,%s\n", held, where)
 	fmt.Fprintf(&b, "known waits:%s\n", cmpOr(strings.TrimPrefix(u.waitsSaid(), ";"), " none"))
+	// time no part of magpie ran: its timers fired that late, as they do
+	// after the computer slept or the system gave magpie no CPU
+	// (stoodStill); not counted against the request
+	stood := "none"
+	if d := u.stood(); d > 0 {
+		stood = d.Round(100*time.Millisecond).String() + " (magpie's timers fired that late: the computer asleep, or magpie given no CPU; not counted)"
+	}
+	fmt.Fprintf(&b, "stood still: %s\n", stood)
 	// the step that held it, by name, though it is no wait magpie knows
 	// of: the first of magpie's own functions on its handler's stack
 	fmt.Fprintf(&b, "stood at: %s\n", cmpOr(own.at, "? (its goroutine not found)"))
 	// a slow body from a body that stopped coming: what had come, and
 	// when the last of it did
 	fmt.Fprintf(&b, "body read: %s\n", u.bodySaid())
+	fmt.Fprintf(&b, "body from: %s\n", u.from.said())
 	bodyRoom.mu.Lock()
 	fmt.Fprintf(&b, "body room: %d of %d bytes held (%s), %d waiting\n", bodyRoom.held, bodyRoom.room, cmpOr(bodyRoom.why, "unset"), len(bodyRoom.queue))
 	bodyRoom.mu.Unlock()

@@ -43,6 +43,44 @@ const advisorTool = "advisor"
 // AdvisorAgent is the User-Agent of the advisor's requests magpie makes.
 const AdvisorAgent = "magpie-advisor/1"
 
+// adviseForKey holds the session of the request that an advisor call, a
+// search or a group review magpie makes is for. The call's own request
+// carries no session header, so its route and row went under "No session
+// ID" on the Routing page, apart from the Claude Code session that asked
+// (JohnRee97129809 on X, #9086). The session is put on the call's route
+// and row only (advisedFor, logSearch), never on its headers: a stick, a
+// rule's key and a plugin read those, and the side call is not to take
+// over the lead's.
+type adviseForKey struct{}
+
+type adviseFor struct{ session, native string }
+
+// withAdviseFor is ctx with h's session, the request's whose side calls
+// are made from ctx. A request that has no session of its own (an advisor
+// call that searches) keeps the one ctx already carries.
+func withAdviseFor(ctx context.Context, h http.Header) context.Context {
+	f := adviseFor{sessionOf(h), nativeSessionOf(h)}
+	if f.session == "" && f.native == "" {
+		if _, ok := ctx.Value(adviseForKey{}).(adviseFor); ok {
+			return ctx
+		}
+	}
+	return context.WithValue(ctx, adviseForKey{}, f)
+}
+
+// advisedFor is the session of the request r, an advisor call, search or
+// group review magpie made, is made for, and that request's own session
+// id. Any other request has none here: what it says is in its headers.
+func advisedFor(r *http.Request) (session, native string) {
+	switch r.UserAgent() {
+	case AdvisorAgent, SearchAgent, ReviewAgent:
+	default:
+		return "", ""
+	}
+	f, _ := r.Context().Value(adviseForKey{}).(adviseFor)
+	return f.session, f.native
+}
+
 // advisorUses is how many times one reply may call the advisor; one more
 // is answered max_uses_exceeded, as Anthropic's server answers it.
 const advisorUses = 3
@@ -50,17 +88,17 @@ const advisorUses = 3
 // advisedHere tells whether magpie runs the advisor of a Messages request
 // it serves on p's model on API to: Claude Code asked for one, the
 // upstream doesn't run it itself, and magpie serves its model.
-func advisedHere(p provider.Provider, from, to provider.Protocol, model string, body []byte, wires map[string]string) bool {
-	adv := advisorAsked(from, body)
-	if adv == "" {
+func advisedHere(r *http.Request, p provider.Provider, from, to provider.Protocol, model string, body []byte, wires map[string]string) bool {
+	resolved := advisorNamed(r, advisorAsked(from, body))
+	if resolved == "" {
 		return false
 	}
 	if to == provider.Anthropic && anthropicModel.MatchString(provider.UpstreamNameIn(wires, p.ID, model)) {
-		if _, ok := advisorModel(p, adv, wires); ok {
+		if _, ok := advisorModel(p, resolved, wires); ok {
 			return false // Anthropic's server runs it (advisorTools)
 		}
 	}
-	_, _, ok := provider.Resolve(adv)
+	_, _, ok := provider.Resolve(resolved)
 	return ok
 }
 
@@ -71,7 +109,7 @@ func advisorAsked(from provider.Protocol, body []byte) string {
 		return ""
 	}
 	adv := ""
-	for _, t := range gjson.GetBytes(body, "tools").Array() {
+	for _, t := range topGet(body, "tools").Array() {
 		typ := t.Get("type").String()
 		if strings.HasPrefix(typ, "advisor_") {
 			if adv == "" {
@@ -90,8 +128,8 @@ func advisorAsked(from provider.Protocol, body []byte) string {
 // request a Claude subscription serves through Claude Code: the run's
 // agent is offered magpie's tools only, never Anthropic's server tool, so
 // magpie answers it whenever it serves the advisor's model.
-func advisedInBridge(from provider.Protocol, body []byte) bool {
-	adv := advisorAsked(from, body)
+func advisedInBridge(r *http.Request, from provider.Protocol, body []byte) bool {
+	adv := advisorNamed(r, advisorAsked(from, body))
 	if adv == "" {
 		return false
 	}
@@ -198,26 +236,69 @@ func adviceApart(m Message) []Message {
 // advisorAsk is what the advisor model is asked after the conversation.
 const advisorAsk = "You are the advisor the assistant has just consulted. Review the conversation above, in which the assistant works on the user's task, and answer its consultation yourself. Give the assistant brief, concrete advice for what to do next: the approach to take, what to check first, and any mistake or risk you see. Write plain text addressed to the assistant; do not call tools."
 
-// adviceMaxTokens is the longest reply the advisor model is asked for.
+// adviceMaxTokens is the fallback reply limit for an advisor whose model has
+// no configured or published output limit.
 const adviceMaxTokens = 4096
+
+// adviceTruncated is the advice result when the advisor ended at max_tokens
+// before returning any text. Truncation is a normal advisor outcome, so the
+// model receives a result and can continue instead of the client seeing the
+// catch-all "unavailable" error (#8333).
+const adviceTruncated = "The advisor response was truncated at its output limit before returning advice."
+
+// advisorMaxTokens is the reply limit for an advisor model: the provider's
+// configured Max output, else the vendor's list or models.dev. A group takes
+// the largest limit among its ready members, since routing may pick any of
+// them; the chosen member's own limit still lowers the request on its way
+// out. The fallback keeps the old 4096 limit for an unknown model.
+func advisorMaxTokens(model string) int {
+	if gid, ok := provider.GroupIDOf(model); ok {
+		if _, ms, found := provider.FindGroup(provider.GroupPrefix + gid); found {
+			limit := 0
+			for _, m := range ms {
+				limit = max(limit, askedOutput(m.Provider, m.Model))
+			}
+			if limit > 0 {
+				return limit
+			}
+		}
+	}
+	if p, vendorModel, ok := provider.Resolve(model); ok {
+		if n := askedOutput(p, vendorModel); n > 0 {
+			return n
+		}
+	}
+	return adviceMaxTokens
+}
 
 // adviceFor is the request the advisor model is asked: the model's own,
 // its system prompt and conversation, with what the model said before the
 // call (said), and the ask after. Its tools are offered with no call
 // allowed, as the conversation calls them. Reasoning is left out: another
 // model's signatures are nothing to it.
-func adviceFor(q *Request, said []Part) *Request {
+func adviceFor(q *Request, said []Part, maxTokens int) *Request {
+	return consultFor(q, said, advisorAsk, maxTokens)
+}
+
+// consultFor is q, the model's request, put to another model: its system
+// prompt and conversation, what the model said after it (said, its words
+// only), then ask, answered in at most maxTokens with no tool called
+// (adviceFor, reviewFor).
+func consultFor(q *Request, said []Part, ask string, maxTokens int) *Request {
 	c := *q
 	c.Advisor, c.WebSearch, c.Stream, c.Format = "", false, false, nil
-	c.Thinking, c.ThinkOff, c.Effort = false, false, ""
+	c.Thinking, c.ThinkOff, c.Effort, c.OutputEffort = false, false, "", ""
 	c.Metadata = nil
-	c.MaxTokens = adviceMaxTokens
+	// the advisor's model is asked with magpie's words in the system and
+	// none of the client's deferred tools: built as any request is
+	c.asSent = false
+	c.MaxTokens = maxTokens
 	c.ToolChoice = "none"
 	c.Tools = slices.DeleteFunc(slices.Clone(q.Tools), func(t Tool) bool { return t.Name == advisorTool })
 	c.System, _ = advisorCut(q.System)
 	var msgs []Message
 	keep := func(m Message) Message {
-		m.Parts = slices.DeleteFunc(slices.Clone(m.Parts), func(p Part) bool { return p.Kind == Thinking })
+		m.Parts = slices.DeleteFunc(slices.Clone(m.Parts), func(p Part) bool { return p.Kind == Thinking || p.Kind == ServerBlock })
 		for i, p := range m.Parts {
 			if p.Kind == Text {
 				m.Parts[i].Text, _ = advisorCut(p.Text)
@@ -237,11 +318,11 @@ func adviceFor(q *Request, said []Part) *Request {
 	if m := keep(Message{Role: "assistant", Parts: said}); len(m.Parts) > 0 {
 		msgs = append(msgs, m)
 	}
-	ask := Part{Kind: Text, Text: advisorAsk}
+	asked := Part{Kind: Text, Text: ask}
 	if n := len(msgs); n > 0 && msgs[n-1].Role == "user" {
-		msgs[n-1].Parts = append(slices.Clone(msgs[n-1].Parts), ask)
+		msgs[n-1].Parts = append(slices.Clone(msgs[n-1].Parts), asked)
 	} else {
-		msgs = append(msgs, Message{Role: "user", Parts: []Part{ask}})
+		msgs = append(msgs, Message{Role: "user", Parts: []Part{asked}})
 	}
 	c.Messages = msgs
 	return &c
@@ -271,7 +352,8 @@ func adviseLog(model, code string, took time.Duration, what string) {
 // what it said before calling the advisor.
 func (s *Server) advise(ctx context.Context, q *Request, said []Part, model string) (string, error) {
 	began := time.Now()
-	body := buildAnthropic(adviceFor(q, said), model)
+	maxTokens := advisorMaxTokens(model)
+	body := buildAnthropic(adviceFor(q, said, maxTokens), model)
 	// the caller named the advisor's model, not magpie's settings, so it is
 	// asked as the caller: the key's models and limits hold it (no
 	// magpieChose, which a search's or a title's model takes)
@@ -298,6 +380,14 @@ func (s *Server) advise(ctx context.Context, q *Request, said []Part, model stri
 		} `json:"usage"`
 	}
 	if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil || w.Code >= 300 || out.Error != nil {
+		// A group tries its next member when one ends empty. If every member
+		// spends its whole output on reasoning, the last cut-void comes back
+		// as an error even though Anthropic's advisor contract treats reaching
+		// the output limit as a normal truncated result.
+		if w.Code >= 300 && strings.Contains(string(w.Body.Bytes()), cutVoidWords) {
+			adviseLog(model, "truncated", time.Since(began), fmt.Sprintf("it reached its output limit before returning advice (%s)", cutVoidWords))
+			return adviceTruncated, nil
+		}
 		msg := http.StatusText(w.Code)
 		if out.Error != nil && out.Error.Message != "" {
 			msg = out.Error.Message
@@ -318,7 +408,7 @@ func (s *Server) advise(ctx context.Context, q *Request, said []Part, model stri
 		what := fmt.Sprintf("%d %s", w.Code, msg)
 		switch {
 		case ctx.Err() != nil:
-			what = ctx.Err().Error() + ", the ask cut short (" + what + ")"
+			what = context.Cause(ctx).Error() + ", the ask cut short (" + what + ")"
 		case err != nil:
 			what = "its reply didn't parse (" + what + ")"
 		}
@@ -333,6 +423,11 @@ func (s *Server) advise(ctx context.Context, q *Request, said []Part, model stri
 	}
 	advice := strings.TrimSpace(text.String())
 	if advice == "" {
+		if out.StopReason == "max_tokens" {
+			adviseLog(model, "truncated", time.Since(began), fmt.Sprintf("it reached its output limit before returning advice (%d output tokens of %d)",
+				out.Usage.Output, maxTokens))
+			return adviceTruncated, nil
+		}
 		// the call ran and was billed, but nothing came back to give the
 		// model: the shape that left no trace anywhere (#7354). How it
 		// ended, what it wrote and how much tell a reply cut at max_tokens
@@ -342,7 +437,7 @@ func (s *Server) advise(ctx context.Context, q *Request, said []Part, model stri
 			kinds = append(kinds, b.Type)
 		}
 		adviseLog(model, "unavailable", time.Since(began), fmt.Sprintf("it answered with no advice (stop_reason %q, %d output tokens of %d, blocks %v)",
-			out.StopReason, out.Usage.Output, adviceMaxTokens, kinds))
+			out.StopReason, out.Usage.Output, maxTokens, kinds))
 		return "", errAdvice{"unavailable", fmt.Errorf("%s said nothing", model)}
 	}
 	return advice, nil

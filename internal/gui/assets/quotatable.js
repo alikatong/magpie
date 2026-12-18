@@ -27,6 +27,13 @@
 // is clicked, and what is open is remembered (magpie.quotaTableOpen, by
 // provider), as the cards remember theirs. A column with nothing in any
 // row (Account, when no row names one) is left out.
+//
+// An account with a daily check-in says how today's went under its name,
+// as its card does, and the vendor's first row has Auto check-in (and
+// Check in now while one isn't in): in the table they were gone, so a
+// WorkBuddy user who picked it lost the switch (Haoxiang581607 on X). A
+// folded provider's row has the switch alone, its accounts' days being
+// under it.
 const TABLE_WINDOWS = 4;
 let sorted = null; // { key, down }
 const opened = new Set(kept("quotaTableOpen", []));
@@ -90,11 +97,14 @@ function windowCell(w, name) {
     const track = el("div", "quota-track"), fill = el("i");
     fill.style.width = quotaFill(w) + "%";
     track.append(fill);
+    // how much of the window's time has gone by (fysly on X)
+    elapsedMark(track, w);
+    markerMark(track, w);
     box.append(track);
   }
   const at = w.resetsAt ? new Date(w.resetsAt) : null;
   if (at) box.append(el("div", "qt-reset", at > Date.now() ? resetClock(at) : t("Reset time passed")));
-  box.title = tipLines(t(w.name) + " · " + text, at && resetText(at, at.toLocaleString(intlLang())), w.tiers && tiersText(w));
+  box.title = tipLines(winName(w) + " · " + text, at ? resetTip(at) : noResetText(w), elapsedTip(w), w.tiers && tiersText(w));
   return box;
 }
 
@@ -120,10 +130,11 @@ function quotaTable(subs) {
     .sort(([a, i], [b, j]) => hrs(a) - hrs(b) || i - j).map(([n]) => n);
   const inCol = (ws, k) => ws.filter((w) => columnOf(w).key === k);
   const extra = (r) => r.ws.filter((w) => !names.includes(columnOf(w).key));
-  const bare = (r) => r.sub.balance && !r.ws.length && !r.sub.error; // a balance and no window
+  // a balance and no window, or a provider's spend (spendCards)
+  const bare = (r) => (r.sub.balance || r.sub.spend) && !r.ws.length && !r.sub.error;
   const more = rows.some((r) => extra(r).length || (r.sub.balance && r.ws.length)) || (!names.length && rows.some(bare));
   const value = (r, key) => key === "sub" ? quotaName(r.sub).toLowerCase()
-    : key === "acct" ? (r.sub.alias || r.sub.user || "").toLowerCase() || null
+    : key === "acct" ? quotaShown(r.sub).text.toLowerCase() || null
     : Math.max(-1, ...inCol(r.ws, key).map(share));
   if (sorted && sorted.key !== "sub" && sorted.key !== "acct" && !names.includes(sorted.key)) sorted = null;
   const by = (val) => (a, b) => {
@@ -139,15 +150,48 @@ function quotaTable(subs) {
     const g = r.sub.user && groups.find((x) => x.rows[0].sub.user && x.rows[0].sub.provider === r.sub.provider);
     if (g) g.rows.push(r); else groups.push({ order: r.order, rows: [r] });
   }
-  // a column's share over a provider's accounts: their mean, -1 when none has one
+  // unread: a column whose windows count some models only (forModels) and
+  // that an account of the group on one of their plans, serving one of
+  // those models, has none of: such a window is there only while it holds
+  // its account or something was spent of it (WorkBuddy AI's
+  // deepseek-v4.1-flash tokens once refused or counted), so nothing says
+  // what the others have left of it. The mean is of the accounts that have
+  // it, and the cell says how many have no data for it, as the cards'
+  // strip does (mergeQuotas; ywxzm03 on X, #10123): they are never counted
+  // as none left nor as full. One whose card has no figure of it ("?")
+  // has no data for it either. unread is how many such accounts there are
+  const unread = (g, key) => {
+    const rs = g.rows.filter((r) => !r.sub.off && !r.sub.error && r.ws.length);
+    const models = new Set(), plans = new Set();
+    for (const r of rs) for (const w of inCol(r.ws, key)) for (const x of w.forModels || []) { models.add(String(x).toLowerCase()); plans.add(r.sub.plan || ""); }
+    return models.size === 0 ? 0 : rs.filter((r) => !inCol(r.ws, key).some((w) => !w.text) && !inCol(r.sub.modelsOffWindows || [], key).length && plans.has(r.sub.plan || "")
+      && (!r.sub.models?.length || r.sub.models.some((x) => models.has(String(x).toLowerCase())))).length;
+  };
+  // a column's share over a provider's accounts: their mean, -1 when none
+  // has one; an account with none of it (unread) is none of the mean
+  // an account turned off or paused (off) is none of the mean (蛋仔 on Discord)
   const mean = (g, key) => {
-    const v = g.rows.map((r) => value(r, key)).filter((x) => x >= 0);
+    const v = g.rows.filter((r) => !r.sub.off).map((r) => value(r, key)).filter((x) => x >= 0);
     return v.length ? Math.round(v.reduce((a, b) => a + b, 0) / v.length) : -1;
   };
   if (sorted) {
     for (const g of groups) g.rows.sort(by((r) => value(r, sorted.key)));
     groups.sort(by((g) => g.rows.length > 1 && sorted.key !== "sub" && sorted.key !== "acct" ? mean(g, sorted.key) : value(g.rows[0], sorted.key)));
   }
+  // the vendor's switch on its first row drawn, as on the first card
+  const switched = new Set();
+  const checkin = (sub, alone) => {
+    if (!sub?.checkins || typeof checkinRow !== "function") return null;
+    const by = sub.checkinBy || "";
+    const row = checkinRow(sub, !switched.has(by), subs);
+    switched.add(by);
+    if (alone) {
+      for (const e of row.querySelectorAll(".ci-say, .ci-days, .ci-past")) e.remove();
+      row.classList.remove("ci-open");
+      if (!row.childElementCount) return null;
+    }
+    return row;
+  };
   const whos = new Map(rows.map((r) => [r, quotaWho(r.sub)]));
   const acct = [...whos.values()].some((x) => x.length);
 
@@ -195,15 +239,19 @@ function quotaTable(subs) {
       s.append(b);
       tr.append(s);
       const n = t("{n} accounts", { n: g.rows.length });
+      const ci = !open && checkin(g.rows.find((r) => r.sub.checkins)?.sub, true);
       if (acct) tr.append(el("td", "qt-acct qt-count", n));
       else s.append(el("span", "plan qt-count", n));
+      if (ci) s.append(ci);
       for (const k of names) {
         const c = el("td", "qt-w"), v = mean(g, k);
+        const lack = unread(g, k);
         if (v >= 0) {
           const box = el("div", "qt-win"), track = el("div", "quota-track"), fill = el("i");
           fill.style.width = v + "%";
           track.append(fill);
           box.append(el("div", "qt-fig", el("span", "qt-n", v + "%")), track);
+          if (lack) box.title = t("{n} more have no data for it: left out", { n: lack });
           c.append(box);
         }
         tr.append(c);
@@ -232,6 +280,8 @@ function quotaTable(subs) {
         s.append(who);
       }
       if (sub.plan || sub.until) s.append(planSpan(sub));
+      const ci = checkin(sub);
+      if (ci) s.append(ci);
       tr.append(s);
       if (acct) {
         const a = el("td", "qt-acct");
@@ -247,7 +297,7 @@ function quotaTable(subs) {
         tr.append(e);
       } else {
         if (bare({ sub, ws })) {
-          const b = el("td", "qt-msg", t("{n} left", { n: sub.balance }));
+          const b = el("td", "qt-msg", sub.spend ? spendText(sub) : t("{n} left", { n: sub.balance }));
           b.colSpan = cols;
           tr.append(b);
         } else for (const n of names) {

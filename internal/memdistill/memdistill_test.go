@@ -8,8 +8,10 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/yetone/magpie/internal/memory"
 	"github.com/yetone/magpie/internal/sessions"
@@ -162,19 +164,48 @@ func TestReadsQuietSessionsOnce(t *testing.T) {
 	if res, err := Run(context.Background(), "auto/m", sb.complete); err != nil || res.Read != 0 || len(sb.asked) != 1 {
 		t.Fatalf("read again: %+v %v %q", res, err, sb.asked)
 	}
-	// it went on: read again, once quiet, with the model picked; the same
-	// memories aren't added twice
+	// it went on: read again, once quiet, with the model picked, from
+	// where the last read ended (its new turn alone); the same memories
+	// aren't added twice
 	sb.at = sb.at.Add(time.Hour)
 	sb.list[0].Last = sb.at.Add(-40 * time.Minute)
+	tr := sb.trs["quiet"]
+	tr.Parts = append(slices.Clone(tr.Parts), sessions.Part{Role: "user", Kind: "text", Text: "quiet: never use npm here, pnpm only"})
+	sb.trs["quiet"] = tr
 	on(t, "picked/m")
 	if res, err := Run(context.Background(), "auto/m", sb.complete); err != nil || res.Read != 2 || res.Added != 0 {
 		t.Fatalf("%+v %v %q", res, err, sb.asked)
 	}
-	if got := sb.asked[1:]; got[0] != "picked/m User: quiet: we deploy with make ship" || got[1] != "picked/m User: going: one" {
+	if got := sb.asked[1:]; got[0] != "picked/m User: quiet: never use npm here, pnpm only" || got[1] != "picked/m User: going: one" {
 		t.Fatalf("%q", got)
 	}
 	if n := len(memories(t)); n != 3 {
 		t.Fatalf("%d memories", n)
+	}
+}
+
+// A finding that says no scope goes where memory_save would put it
+// (memory.DefaultScope, #8188): how the user wants things everywhere, a
+// fact in the conversation's project.
+func TestUnsaidScopeFollowsKind(t *testing.T) {
+	sb := newSandbox(t)
+	on(t, "")
+	sb.session("quiet", time.Hour, "quiet: we deploy with make ship", "answer me in Chinese")
+	sb.reply = func(user string) (string, error) {
+		return `[
+			{"text":"Answers in Chinese","kind":"preference","quote":"answer me in Chinese"},
+			{"text":"Deploys go out with make ship","kind":"fact","quote":"we deploy with make ship"}
+		]`, nil
+	}
+	if res, err := Run(context.Background(), "auto/m", sb.complete); err != nil || res.Added != 2 {
+		t.Fatalf("%+v %v", res, err)
+	}
+	proj := memory.ProjectOf(filepath.Join(sb.dir, "proj"))
+	want := map[string]string{"Answers in Chinese": memory.Global, "Deploys go out with make ship": "project:" + proj.Key}
+	for _, m := range memories(t) {
+		if want[m.Text] != m.Scope {
+			t.Errorf("%s: kept in %s, want %s", m.Text, m.Scope, want[m.Text])
+		}
 	}
 }
 
@@ -217,19 +248,29 @@ func TestWhatIsSent(t *testing.T) {
 	}
 }
 
-// A long conversation is cut to its start and end within budget, never
-// mid-rune.
+// A long conversation is sent in order until budget is full, never
+// mid-rune, and used says how far it went; one turn alone longer than
+// budget is cut to it and still counted gone through.
 func TestLongConversationCut(t *testing.T) {
 	var parts []sessions.Part
 	for i := range 200 {
 		parts = append(parts, sessions.Part{Role: "user", Kind: "text", Text: fmt.Sprintf("turn %d 用中文回答", i)}, sessions.Part{Role: "assistant", Kind: "text", Text: strings.Repeat("长", 3000)})
 	}
-	s, turns := transcript(sessions.Transcript{Parts: parts})
-	if turns != 200 || len(s) > budget+20 || !strings.Contains(s, "turn 0 ") || !strings.Contains(s, "turn 199 ") || !strings.Contains(s, "[…]") || !strings.ContainsRune(s, '长') {
-		t.Fatalf("%d %d", turns, len(s))
+	s, turns, used := upTo(parts)
+	if len(s) > budget || used >= len(parts) || used == 0 || turns != (used+1)/2 || !strings.Contains(s, "turn 0 ") || strings.Contains(s, "turn 199 ") || !strings.ContainsRune(s, '长') {
+		t.Fatalf("%d turns, %d used, %d bytes", turns, used, len(s))
 	}
-	if !strings.Contains(s, "…") || strings.ContainsRune(s, '�') {
+	if !strings.Contains(s, "…") || strings.ContainsRune(s, '�') || !utf8.ValidString(s) {
 		t.Fatal("cut badly")
+	}
+	// what is left starts where used ends
+	rest, _, _ := upTo(parts[used:])
+	if strings.Contains(rest, "turn 0 ") || !strings.HasPrefix(rest, "User: turn ") && !strings.HasPrefix(rest, "Assistant: ") {
+		t.Fatalf("%.40q", rest)
+	}
+	long := []sessions.Part{{Role: "user", Kind: "text", Text: strings.Repeat("长", 4000) + strings.Repeat("x", 30000)}}
+	if s, turns, used := upTo(long); len(s) > budget || turns != 1 || used != 1 || !utf8.ValidString(s) {
+		t.Fatalf("%d %d %d", len(s), turns, used)
 	}
 }
 
@@ -541,7 +582,7 @@ func TestKeepOffAsksNoModel(t *testing.T) {
 			default:
 			}
 			return "m/x"
-		}, nil)
+		}, nil, nil)
 	}()
 	// a hundred rounds, at least, of 1ms each while off
 	select {
@@ -553,4 +594,193 @@ func TestKeepOffAsksNoModel(t *testing.T) {
 		t.Fatal(err)
 	}
 	<-asked // the round after, waited on and not timed
+}
+
+// A magpie that doesn't serve the gateway (the app beside the service,
+// magpie web beside the app) leaves reading and tidying to the one that
+// does: switched on, its rounds ask no model and write no run into
+// distill.json, where the Memory tab would show its failure. Once it
+// serves the gateway, the next round reads (#7399).
+func TestKeepReadsOnlyWhereTheGatewayIsServed(t *testing.T) {
+	newSandbox(t)
+	if _, err := change(func(s *State) { s.On = true }); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	asked := make(chan struct{}, 1)
+	rounds := make(chan struct{})
+	var serving atomic.Bool
+	done := make(chan struct{})
+	t.Cleanup(func() { cancel(); <-done })
+	go func() {
+		defer close(done)
+		Keep(ctx, time.Millisecond, time.Millisecond, func() string {
+			select {
+			case asked <- struct{}{}:
+			default:
+			}
+			return ""
+		}, nil, func() bool {
+			s := serving.Load()
+			select {
+			case rounds <- struct{}{}:
+			case <-ctx.Done():
+			}
+			return s
+		})
+	}()
+	// twenty rounds counted, not timed, without the gateway served here
+	for range 20 {
+		select {
+		case <-rounds:
+		case <-asked:
+			t.Fatal("not serving the gateway, it asked for a model")
+		}
+	}
+	select {
+	case <-asked:
+		t.Fatal("not serving the gateway, it asked for a model")
+	default:
+	}
+	if st, err := Load(); err != nil || !st.Last.IsZero() || st.Error != "" {
+		t.Fatalf("not serving the gateway, a run was written: %+v %v", st, err)
+	}
+	serving.Store(true)
+	go func() {
+		for {
+			select {
+			case <-rounds:
+			case <-ctx.Done():
+				return
+			}
+		}
+	}()
+	<-asked // the round after, waited on and not timed
+}
+
+// With Keep on, what is found is in use at once, still inferred and
+// from where it came; off (the default), it waits To review, and turning
+// Keep on leaves what waits where it is. The run records which it did, for
+// the row's line (#8712).
+func TestKeepPutsWhatIsFoundInUse(t *testing.T) {
+	sb := newSandbox(t)
+	on(t, "")
+	if st, _ := Load(); st.Keep {
+		t.Fatal("Keep is on by default")
+	}
+	sb.reply = func(user string) (string, error) {
+		_, conv, _ := strings.Cut(user, "Conversation:\n\n")
+		if strings.HasPrefix(conv, "User: a") {
+			return `[{"text":"Uses pnpm for now","kind":"preference","scope":"global","quote":"pnpm for now"}]`, nil
+		}
+		return `[{"text":"Answers in Chinese","kind":"preference","scope":"global","quote":"answer in Chinese"}]`, nil
+	}
+	sb.session("a", time.Hour, "a: pnpm for now", "ok")
+	if res, err := Run(context.Background(), "a/m", sb.complete); err != nil || res.Added != 1 {
+		t.Fatalf("%+v %v", res, err)
+	}
+	if st, _ := Load(); st.Kept {
+		t.Fatalf("a run with Keep off says its finding is in use: %+v", st)
+	}
+	if st, err := SetKeep(true); err != nil || !st.Keep {
+		t.Fatalf("%+v %v", st, err)
+	}
+	if st, _ := Load(); !st.Keep || !st.On {
+		t.Fatalf("not kept: %+v", st)
+	}
+	sb.session("b", time.Hour, "b: answer in Chinese", "ok")
+	if res, err := Run(context.Background(), "a/m", sb.complete); err != nil || res.Added != 1 {
+		t.Fatalf("%+v %v", res, err)
+	}
+	if st, _ := Load(); !st.Kept || st.Added != 1 {
+		t.Fatalf("the row isn't told this run's finding is in use: %+v", st)
+	}
+	want := map[string]string{"Uses pnpm for now": memory.Candidate, "Answers in Chinese": memory.Active}
+	for _, m := range memories(t) {
+		if want[m.Text] != m.Status || m.Origin != memory.FromInferred || len(m.Sources) != 1 {
+			t.Errorf("%+v", m)
+		}
+		delete(want, m.Text)
+	}
+	if len(want) != 0 {
+		t.Fatalf("not saved: %v", want)
+	}
+}
+
+// What waits To review isn't shown to the model as known, so a second
+// conversation that says the same proposes it again, and that puts it in
+// use; the same conversation read again doesn't, and one the user threw
+// away stays away however many say it (#8712). The instructions keep the
+// user's hedging.
+func TestSecondConversationPutsItInUse(t *testing.T) {
+	sb := newSandbox(t)
+	on(t, "")
+	var users []string
+	sb.reply = func(user string) (string, error) {
+		users = append(users, user)
+		return `[{"text":"Uses pnpm for now","kind":"preference","scope":"global","quote":"pnpm for now"},
+			{"text":"Likes tabs","kind":"preference","scope":"global","quote":"tabs"}]`, nil
+	}
+	sb.session("a", time.Hour, "pnpm for now, and tabs", "ok")
+	if res, err := Run(context.Background(), "a/m", sb.complete); err != nil || res.Added != 2 {
+		t.Fatalf("%+v %v", res, err)
+	}
+	for _, m := range memories(t) {
+		if m.Status != memory.Candidate {
+			t.Fatalf("first conversation: %+v", m)
+		}
+		if m.Text == "Likes tabs" {
+			if err := memory.Remove(m.ID); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	// a goes on, with a turn of the user's, and is read again: still one
+	// conversation
+	sb.at = sb.at.Add(time.Hour)
+	sb.list[0].Last = sb.at.Add(-40 * time.Minute)
+	tr := sb.trs["a"]
+	tr.Parts = append(slices.Clone(tr.Parts), sessions.Part{Role: "user", Kind: "text", Text: "pnpm for now, and tabs, as I said"})
+	sb.trs["a"] = tr
+	if res, err := Run(context.Background(), "a/m", sb.complete); err != nil || res.Read != 1 || res.Added != 0 {
+		t.Fatalf("%+v %v", res, err)
+	}
+	if ms := memories(t); len(ms) != 1 || ms[0].Status != memory.Candidate || len(ms[0].Sources) != 1 {
+		t.Fatalf("a read again: %+v", ms[0])
+	}
+	// another conversation in the same folder: a global memory needs two
+	// projects
+	sb.session("a2", time.Hour, "pnpm for now, and tabs", "ok")
+	if res, err := Run(context.Background(), "a/m", sb.complete); err != nil || res.Read != 1 || res.Added != 0 {
+		t.Fatalf("%+v %v", res, err)
+	}
+	if ms := memories(t); len(ms) != 1 || ms[0].Status != memory.Candidate || len(ms[0].Sources) != 2 {
+		t.Fatalf("a second conversation in one project: %+v", ms[0])
+	}
+	sb.session("b", time.Hour, "pnpm for now, and tabs", "ok").Cwd = filepath.Join(sb.dir, "other")
+	if res, err := Run(context.Background(), "a/m", sb.complete); err != nil || res.Read != 1 || res.Added != 0 {
+		t.Fatalf("%+v %v", res, err)
+	}
+	last := users[len(users)-1]
+	if known, _, _ := strings.Cut(last, "Conversation:"); strings.Contains(known, "pnpm") {
+		t.Fatalf("a candidate was shown as known:\n%s", known)
+	}
+	ms := memories(t)
+	if len(ms) != 1 || ms[0].Text != "Uses pnpm for now" || ms[0].Status != memory.Active || ms[0].Origin != memory.FromInferred || len(ms[0].Sources) != 3 {
+		t.Fatalf("after a conversation in a second project: %+v", ms)
+	}
+	// in use now, it is known and shown
+	sb.session("c", time.Hour, "pnpm for now, and tabs", "ok")
+	if _, err := Run(context.Background(), "a/m", sb.complete); err != nil {
+		t.Fatal(err)
+	}
+	if known, _, _ := strings.Cut(users[len(users)-1], "Conversation:"); !strings.Contains(known, "- Uses pnpm for now") {
+		t.Fatalf("in use, not shown as known:\n%s", known)
+	}
+	if n := len(memories(t)); n != 1 {
+		t.Fatalf("%d memories: a deleted one came back", n)
+	}
+	if !strings.Contains(prompt, `Keep the user's hedging in the text ("for now", "maybe", "I think")`) {
+		t.Fatal("the instructions don't keep the user's hedging")
+	}
 }

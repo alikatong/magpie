@@ -28,10 +28,12 @@ const (
 	stHead = 1 << iota
 	stContentHash
 	stCdRead
-	stTotal
+	stTotal // an older magpie's Codex running total: read past, never written
 	stClaude
 	stCodexIdentity
 	stMore
+	// each day kept has its shares in peak hours (day.Peaks) after its skills
+	stPeaks
 )
 
 // encodeCache writes c in the binary form, a file's parse at a time:
@@ -139,6 +141,16 @@ func appendJSON(b []byte, v any) ([]byte, error) {
 	return append(b, j...), nil
 }
 
+// moreBlob is a state's stMore record: its StateMore, and its
+// AgentOnly's subagent fields under the keys they had in StateMore, so a
+// cache reads the same before and after they moved.
+type moreBlob struct {
+	*StateMore
+	Task     string     `json:"task,omitempty"`
+	TaskRead bool       `json:"task_read,omitempty"`
+	SubMeta  *ccSubMeta `json:"sub_meta,omitempty"`
+}
+
 // appendBinary is st in the binary form. Every field the JSON form kept is
 // here (TestCacheBinaryKnowsEveryField).
 func (st *state) appendBinary(b []byte) ([]byte, error) {
@@ -152,17 +164,18 @@ func (st *state) appendBinary(b []byte) ([]byte, error) {
 	if st.CdRead {
 		flags |= stCdRead
 	}
-	if st.Total != nil {
-		flags |= stTotal
-	}
 	if st.Claude != nil {
 		flags |= stClaude
 	}
 	if st.CodexIdentity != nil {
 		flags |= stCodexIdentity
 	}
-	if st.StateMore != nil {
+	o := st.only()
+	if st.StateMore != nil || o.Task != "" || o.TaskRead || o.SubMeta != nil {
 		flags |= stMore
+	}
+	if slices.ContainsFunc(st.Days, func(e entry[*day]) bool { return e.v != nil && e.v.Peaks != nil }) {
+		flags |= stPeaks
 	}
 	b = binary.AppendUvarint(b, flags)
 	b = appendStr(b, st.Agent)
@@ -206,16 +219,17 @@ func (st *state) appendBinary(b []byte) ([]byte, error) {
 		b = binary.AppendVarint(b, int64(d.Replies))
 		b = appendNamedInt(b, d.Tools)
 		b = appendNamedInt(b, d.Skills)
+		if flags&stPeaks != 0 {
+			b = appendNamedTokens(b, d.Peaks)
+		}
 	}
 	b = appendStr(b, st.Entry)
-	b = appendStr(b, st.Msg)
-	b = appendStr(b, st.MsgModel)
-	b = appendTokens(b, st.MsgUse)
-	b = appendStr(b, st.MsgDay)
+	m := st.lastMsg()
+	b = appendStr(b, m.Msg)
+	b = appendStr(b, m.MsgModel)
+	b = appendTokens(b, m.MsgUse)
+	b = appendStr(b, m.MsgDay)
 	b = appendStr(b, st.Model)
-	if st.Total != nil {
-		b = appendTokens(b, *st.Total)
-	}
 	b = appendStr(b, st.Provider)
 	if st.Claude != nil {
 		if b, err = appendJSON(b, st.Claude); err != nil {
@@ -227,8 +241,8 @@ func (st *state) appendBinary(b []byte) ([]byte, error) {
 			return nil, err
 		}
 	}
-	if st.StateMore != nil {
-		if b, err = appendJSON(b, st.StateMore); err != nil {
+	if flags&stMore != 0 {
+		if b, err = appendJSON(b, moreBlob{st.StateMore, o.Task, o.TaskRead, o.SubMeta}); err != nil {
 			return nil, err
 		}
 	}
@@ -411,6 +425,9 @@ func (r *reader) state() *state {
 				}
 				d.Prompts, d.Replies = r.int(), r.int()
 				d.Tools, d.Skills = r.namedInt(), r.namedInt()
+				if flags&stPeaks != 0 {
+					d.Peaks = r.namedTokens()
+				}
 			}
 			if r.bad {
 				return nil
@@ -419,14 +436,12 @@ func (r *reader) state() *state {
 		}
 	}
 	st.Entry = r.name()
-	st.Msg = r.str()
-	st.MsgModel = r.name()
-	st.MsgUse = r.tokens()
-	st.MsgDay = r.name()
+	if m := msgOf(BuddyMsg{r.str(), r.name(), r.tokens(), r.name()}); m != nil {
+		st.ownOnly().BuddyMsg = m
+	}
 	st.Model = r.name()
 	if flags&stTotal != 0 {
-		t := r.tokens()
-		st.Total = &t
+		r.tokens() // a running total no parse has kept since codexUsageState
 	}
 	st.Provider = r.name()
 	if flags&stClaude != 0 {
@@ -436,9 +451,17 @@ func (r *reader) state() *state {
 		r.json(&st.CodexIdentity)
 	}
 	if flags&stMore != 0 {
-		r.json(&st.StateMore)
+		var m moreBlob
+		r.json(&m)
+		if !m.StateMore.zero() {
+			st.StateMore = m.StateMore
+		}
+		if m.Task != "" || m.TaskRead || m.SubMeta != nil {
+			o := st.ownOnly()
+			o.Task, o.TaskRead, o.SubMeta = m.Task, m.TaskRead, m.SubMeta
+		}
 	}
-	if flags >= stMore<<1 || len(r.b) > 0 {
+	if flags >= stPeaks<<1 || len(r.b) > 0 {
 		r.fail()
 	}
 	if r.bad {
@@ -451,10 +474,10 @@ func (r *reader) state() *state {
 // decodeCacheBinary is decodeCache of a file in the binary form.
 func decodeCacheBinary(b []byte, zone string) (map[string]*state, bool) {
 	c, ok := readCacheBinary(b)
-	if !ok || c.Version != cacheVersion || c.Zone != zone || c.Files == nil {
+	if !ok || !readsVersion(c.Version) || c.Zone != zone || c.Files == nil {
 		return nil, false
 	}
-	return keepCurrent(c.Files, c.Parsers), true
+	return keepCurrent(c.Files, c.Parsers, c.Version), true
 }
 
 // readCacheBinary is the kept file b in the binary form as it was written,

@@ -7,9 +7,11 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/yetone/magpie/internal/appdir"
 	"github.com/yetone/magpie/internal/lazyre"
+	"github.com/yetone/magpie/internal/provider"
 )
 
 // WorkBuddy (Tencent's desktop agent) keeps its sessions much as Claude
@@ -225,13 +227,23 @@ func workbuddyLine(s *state, b []byte, main bool) {
 	t := Tokens{Input: max(0, in-read-write), Output: out, CacheRead: read, CacheWrite: write}
 	model := cmp.Or(p.Model, p.RequestModel, s.Model, "auto")
 	id := p.MessageID
-	if id != "" && id == s.Msg {
+	if last := s.lastMsg(); id != "" && id == last.Msg {
 		// another line of the reply counted: its usage stands for the whole
-		s.unuse(s.MsgDay, s.MsgModel, s.MsgUse)
+		if was := s.more().MsgAt; !was.IsZero() {
+			s.unuseAt(was, last.MsgModel, last.MsgUse)
+		} else {
+			s.unuse(last.MsgDay, last.MsgModel, last.MsgUse)
+		}
 	}
-	date := dateOf(at)
-	s.Msg, s.MsgModel, s.MsgUse, s.MsgDay = id, model, t, date
-	s.use(date, model, t)
+	*s.ownMsg() = BuddyMsg{id, model, t, dateOf(at)}
+	// kept for a model billed by the hour alone, whose share in peak hours
+	// it takes back
+	if provider.HourBilled(model) {
+		s.own().MsgAt = at
+	} else if s.StateMore != nil {
+		s.StateMore.MsgAt = time.Time{}
+	}
+	s.useAt(at, model, t)
 }
 
 // wbPrompt is the words typed in a user message: its input_text blocks,

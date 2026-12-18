@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -48,6 +49,12 @@ type fakeDAV struct {
 	// gets are the reads, full those answered with the file, of bytes
 	// bytes in all, and notModified those answered 304
 	gets, full, bytes, notModified int
+	// move: HEAD, DELETE and MOVE are answered (else 405, as before), and
+	// noMove answers MOVE 405 still, as a server that can't move a file
+	// over another; moves are those made, puts counting them as writes of
+	// the file they went to (a temporary file's PUT is none)
+	move, noMove bool
+	moves        int
 }
 
 func (f *fakeDAV) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -106,7 +113,9 @@ func (f *fakeDAV) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		b, _ := io.ReadAll(r.Body)
 		f.n++
-		f.puts++
+		if !strings.HasSuffix(r.URL.Path, ".part") {
+			f.puts++
+		}
 		f.files[r.URL.Path], f.etags[r.URL.Path] = b, fmt.Sprintf(`"%d"`, f.n)
 		if f.mtimes == nil {
 			f.mtimes = map[string]time.Time{}
@@ -125,6 +134,74 @@ func (f *fakeDAV) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		f.dirs[p] = true
 		w.WriteHeader(http.StatusCreated)
+	case http.MethodHead:
+		if !f.move {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		b, ok := f.files[r.URL.Path]
+		if !ok {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		if f.lastModified {
+			w.Header().Set("Last-Modified", f.mtimes[r.URL.Path].Format(http.TimeFormat))
+		} else {
+			w.Header().Set("ETag", f.etags[r.URL.Path])
+		}
+		w.Header().Set("Content-Length", fmt.Sprint(len(b)))
+		w.WriteHeader(http.StatusOK)
+	case http.MethodDelete:
+		if !f.move {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		if _, ok := f.files[r.URL.Path]; !ok {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		delete(f.files, r.URL.Path)
+		delete(f.etags, r.URL.Path)
+		w.WriteHeader(http.StatusNoContent)
+	case "MOVE":
+		if !f.move {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		if f.noMove {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		b, ok := f.files[r.URL.Path]
+		if !ok {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		to, err := url.Parse(r.Header.Get("Destination"))
+		if err != nil || to.Host != r.Host {
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
+		_, there := f.files[to.Path]
+		if there && r.Header.Get("Overwrite") == "F" {
+			w.WriteHeader(http.StatusPreconditionFailed)
+			return
+		}
+		f.n++
+		f.moves++
+		f.puts++
+		f.files[to.Path], f.etags[to.Path] = b, fmt.Sprintf(`"%d"`, f.n)
+		delete(f.files, r.URL.Path)
+		delete(f.etags, r.URL.Path)
+		if f.mtimes == nil {
+			f.mtimes = map[string]time.Time{}
+		}
+		f.mtimes[to.Path] = time.Date(2026, 1, 1, 0, 0, f.n, 0, time.UTC)
+		if there {
+			w.WriteHeader(http.StatusNoContent)
+		} else {
+			w.WriteHeader(http.StatusCreated)
+		}
 	default:
 		w.WriteHeader(http.StatusMethodNotAllowed)
 	}
@@ -585,18 +662,27 @@ func TestSyncRace(t *testing.T) {
 	if err := Now(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	// providers changed on both since: the newer, here, stays whole, and
-	// the other's is kept aside
-	if got := ids(); !slices.Equal(got, []string{"one=k", "three=k"}) {
+	// providers changed on both since, each a provider of its own: joined,
+	// the other's two here and this one's three on the server (a provider
+	// edited on both sides keeps the newer edit and the other is kept
+	// aside: TestSyncTeraCloudStillSeesOtherWrites, TestLastEditOfAProviderStays)
+	if got := ids(); !slices.Equal(got, []string{"one=k", "three=k", "two=k"}) {
 		t.Fatalf("after the race: %v", got)
 	}
-	if n := Status().Notice; n == nil || !slices.Equal(n.There, []string{"providers"}) {
-		t.Fatalf("notice: %+v", n)
-	}
 	remote, err := backup.Open(fake.files["/dav/magpie/magpie.magpie-backup"], "p")
-	if err != nil || !slices.ContainsFunc(remote.Providers, func(p provider.Provider) bool { return p.ID == "three" }) {
+	if err != nil || !hasProviders(remote, "two", "three") {
 		t.Fatalf("server: %v %+v", err, remote.Providers)
 	}
+}
+
+// hasProviders is whether b holds a provider of each id.
+func hasProviders(b backup.Bundle, ids ...string) bool {
+	for _, id := range ids {
+		if !slices.ContainsFunc(b.Providers, func(p provider.Provider) bool { return p.ID == id }) {
+			return false
+		}
+	}
+	return true
 }
 
 func must[T any](v T, err error) T {

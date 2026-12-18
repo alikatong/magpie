@@ -3,6 +3,7 @@ package gui
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -215,6 +216,79 @@ func TestPrivacyModelPick(t *testing.T) {
 	}
 }
 
+// Where Privacy Filter runs (gunmu0721 on X: on his display's small
+// card): the state has the GPUs to pick and the pick, only for Privacy
+// Filter on disk, and device hands the pick to pii.
+func TestPrivacyModelDevice(t *testing.T) {
+	h := t.TempDir()
+	t.Setenv("HOME", h)
+	t.Setenv("USERPROFILE", h)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(h, ".config"))
+	t.Setenv("XDG_CACHE_HOME", filepath.Join(h, ".cache"))
+	var did []string
+	fakes := map[string]*fakeModel{
+		pii.PrivacyFilter: {id: pii.PrivacyFilter, installed: true, did: &did},
+		pii.AstrLinkGuard: {id: pii.AstrLinkGuard, installed: true, did: &did},
+	}
+	gpus := []pii.Device{{ID: "Vulkan0", Description: "GT 1030", Type: "gpu", Memory: 2 << 30}, {ID: "Vulkan1", Description: "RTX 4090", Type: "gpu", Memory: 24 << 30}}
+	known := false
+	wasOf, wasModels, wasDevices, wasSet := modelOf, models, devicesOf, setDevice
+	t.Cleanup(func() { modelOf, models, devicesOf, setDevice = wasOf, wasModels, wasDevices, wasSet })
+	modelOf = func(id string) pii.Model { return fakes[id] }
+	models = func() []pii.Model { return []pii.Model{fakes[pii.PrivacyFilter], fakes[pii.AstrLinkGuard]} }
+	devicesOf = func() ([]pii.Device, bool) {
+		if !known {
+			return nil, false
+		}
+		return gpus, true
+	}
+	setDevice = func(d string) error {
+		did = append(did, "device "+d)
+		if d == "bad" {
+			return fmt.Errorf("bad device")
+		}
+		return settings.SetRedactModelDevice(d)
+	}
+	srv := webPageHandler(t, webHost{func() {}}, nil)
+	do := func(body string, code int) privacyModelJSON {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		method := "POST"
+		if body == "" {
+			method = "GET"
+		}
+		srv.ServeHTTP(rec, httptest.NewRequest(method, "/api/privacy-model", strings.NewReader(body)))
+		var st privacyModelJSON
+		if rec.Code != code || code == http.StatusOK && json.Unmarshal(rec.Body.Bytes(), &st) != nil {
+			t.Fatalf("%s: %d %s", body, rec.Code, rec.Body)
+		}
+		return st
+	}
+	// AstrLink Guard, a new user's model, has no GPU to pick
+	if st := do("", http.StatusOK); st.Model != pii.AstrLinkGuard || st.Devices != nil || st.Listing || st.RunOn != "" {
+		t.Fatalf("AstrLink Guard's state: %+v", st)
+	}
+	do(`{"do":"pick","model":"privacy-filter"}`, http.StatusOK)
+	did = nil
+	if st := do("", http.StatusOK); st.Model != pii.PrivacyFilter || !st.Listing || st.Devices != nil {
+		t.Fatalf("while listed: %+v", st)
+	}
+	known = true
+	if st := do("", http.StatusOK); st.Listing || len(st.Devices) != 2 || st.RunOn != "" {
+		t.Fatalf("listed: %+v", st)
+	}
+	if st := do(`{"do":"device","device":"Vulkan1"}`, http.StatusOK); st.RunOn != "Vulkan1" || settings.Load().RedactModelDevice != "Vulkan1" {
+		t.Fatalf("picked Vulkan1: %+v", st)
+	}
+	do(`{"do":"device","device":"bad"}`, http.StatusBadRequest)
+	if st := do(`{"do":"device","device":""}`, http.StatusOK); st.RunOn != "" {
+		t.Fatalf("back to automatic: %+v", st)
+	}
+	if strings.Join(did, ", ") != "device Vulkan1, device bad, device " {
+		t.Fatalf("did %v", did)
+	}
+}
+
 // Models folder (MetalHqa on X: both went onto the C: drive): Move… takes
 // the picker's folder and moves what is downloaded there, the state says
 // where the models are and that the user picked it, Move back returns them
@@ -294,6 +368,71 @@ func TestPrivacyModelFolder(t *testing.T) {
 	srv.ServeHTTP(rec, httptest.NewRequest("POST", "/api/privacy-model", strings.NewReader(`{"do":"folder","dir":"relative/path"}`)))
 	if rec.Code == http.StatusOK {
 		t.Fatalf("a relative folder was accepted")
+	}
+}
+
+// A poll that a move ends during says the move is done only with the
+// folder it ended in (#7767, red on macOS CI). The state read the folder,
+// the move then ended, and its state read after said done: the old
+// folder, and the page, done, stopped asking with it shown. Here the move
+// back runs from start to end at the moment the state reads the move's.
+func TestPrivacyModelFolderStateIsOneMoment(t *testing.T) {
+	h := t.TempDir()
+	t.Setenv("HOME", h)
+	t.Setenv("USERPROFILE", h)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(h, ".config"))
+	t.Setenv("XDG_CACHE_HOME", filepath.Join(h, ".cache"))
+	t.Cleanup(func() { settings.SetRedactModelDir("") })
+	def := pii.Root()
+	held := filepath.Join(def, "astrlink-guard", "rev", "model.onnx")
+	if err := os.MkdirAll(filepath.Dir(held), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(held, []byte("weights"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	picked := filepath.Join(t.TempDir(), "models")
+	srv := webPageHandler(t, folderOnly{}, nil)
+	get := func() privacyModelJSON {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, httptest.NewRequest("GET", "/api/privacy-model", nil))
+		var st privacyModelJSON
+		if rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &st) != nil {
+			t.Fatalf("%d %s", rec.Code, rec.Body)
+		}
+		return st
+	}
+	ended := func() {
+		t.Helper()
+		for end := time.Now().Add(30 * time.Second); pii.MoveState().Moving; time.Sleep(5 * time.Millisecond) {
+			if time.Now().After(end) {
+				t.Fatal("the move never ended")
+			}
+		}
+	}
+	if err := pii.MoveTo(picked); err != nil {
+		t.Fatal(err)
+	}
+	ended()
+	if st := get(); !st.FolderSet || st.Folder != tilde(picked) {
+		t.Fatalf("moved: %+v", st)
+	}
+	t.Cleanup(func() { moveState = pii.MoveState })
+	moveState = func() pii.Moving {
+		moveState = pii.MoveState
+		if err := pii.MoveTo(""); err != nil {
+			t.Fatal(err)
+		}
+		ended()
+		return pii.MoveState()
+	}
+	st := get()
+	if st.Moving.Moving || settings.Load().RedactModelDir != "" {
+		t.Fatalf("the move back didn't end in the poll: %+v", st)
+	}
+	if st.FolderSet || st.Folder != tilde(def) {
+		t.Fatalf("done, with the folder before the move: %+v", st)
 	}
 }
 

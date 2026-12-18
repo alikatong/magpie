@@ -24,7 +24,7 @@ import (
 
 const sessionsSearchUsage = "usage: magpie sessions search <words…> [--agent <agent>] [--days N|today|all] [--limit N] [--wait <duration>] [--json]"
 
-const sessionsShowUsage = "usage: magpie sessions show <agent:id> [--find <words>] [--from N] [--max-chars N] [--json]"
+const sessionsShowUsage = "usage: magpie sessions show <agent:id> [--find <words>] [--from N] [--max-chars N] [--full] [--json]"
 
 // searchWait is how long `magpie sessions search` waits for the index to
 // be brought up to date: the first time on a long history it is made,
@@ -33,26 +33,28 @@ const searchWait = 60 * time.Second
 
 // sessionsTextHow is how the command's texts say to ask for more.
 var sessionsTextHow = sessions.TextHow{
-	More: "ask with a higher --limit",
-	Read: "Read one with: magpie sessions show <agent:id> --find <words>",
-	From: func(s sessions.Session, n int) string {
-		return fmt.Sprintf("magpie sessions show %s --from %d", sessions.SessionRef(s), n)
-	},
+	More:   "ask with a higher --limit (up to 100)",
+	Most:   100,
+	Narrow: "--agent, --days, or more words",
+	Read:   "Read one with: magpie sessions show <agent:id> --find <words>",
+	// From and Whole: showHow, which keeps show's own flags
 }
 
 // errNotAsked: nothing is read until the user allows it.
 var errNotAsked = errors.New(notAskedLine)
 
 type searchOpts struct {
-	words []string
-	agent string
-	days  int // -1: every day
-	limit int
-	wait  time.Duration
-	json  bool
-	find  string
-	from  int
-	most  int
+	words   []string
+	agent   string
+	days    int // -1: every day
+	limit   int
+	wait    time.Duration
+	json    bool
+	find    string
+	from    int
+	fromSet bool
+	most    int
+	full    bool // show: each message whole, never cut at 8000 characters
 }
 
 // parseSearchArgs reads the arguments of search (or show): words, and
@@ -84,6 +86,12 @@ func parseSearchArgs(args []string, show bool) (searchOpts, error) {
 				return o, fmt.Errorf("--json takes no value\n%s", use)
 			}
 			o.json = true
+			continue
+		case name == "--full" && show:
+			if has {
+				return o, fmt.Errorf("--full takes no value\n%s", use)
+			}
+			o.full = true
 			continue
 		case name == "-h" || name == "--help":
 			return o, fmt.Errorf("%s", use)
@@ -133,6 +141,7 @@ func parseSearchArgs(args []string, show bool) (searchOpts, error) {
 			o.find = v
 		case "--from":
 			o.from, err = num()
+			o.fromSet = err == nil
 		case "--max-chars":
 			o.most, err = num()
 		}
@@ -195,10 +204,13 @@ func sessionsSearchTo(w io.Writer, args []string) error {
 	}
 	var since time.Time
 	if o.days > 0 {
-		y, m, d := time.Now().Date()
-		since = time.Date(y, m, d-(o.days-1), 0, 0, 0, 0, time.Local)
+		loc := sessions.Local() // Settings' time zone, else the system's
+		y, m, d := time.Now().In(loc).Date()
+		since = time.Date(y, m, d-(o.days-1), 0, 0, 0, 0, loc)
 	}
-	found, err := sessions.SearchSaidSince(ctx, needle, o.agent, since, o.limit)
+	// the session an agent runs this from is left out: it holds what the
+	// agent was just told, not an earlier session (plugins#1878)
+	found, err := sessions.SearchSaidSince(ctx, needle, o.agent, since, o.limit, sessions.CallersOf(os.Getenv)...)
 	if errors.Is(err, sessions.ErrNoWords) {
 		return fmt.Errorf("nothing to search for: the words need a letter or digit\n%s", sessionsSearchUsage)
 	}
@@ -228,23 +240,41 @@ func sessionsShowTo(w io.Writer, args []string) error {
 	if err != nil {
 		return err
 	}
+	ask := sessions.ReadAsk{Find: o.find, From: o.from, FromSet: o.fromSet, MaxChars: o.most, Whole: o.full}
+	how := showHow(o)
 	if o.json {
-		var tr sessions.Transcript
-		if needle := sessions.NeedleOf(o.find); needle != "" {
-			tr, err = sessions.TranscriptAt(s, needle)
-		} else {
-			tr, err = sessions.TranscriptOf(s)
-		}
+		// the parts the text would show, from where it would: --json
+		// read from the start whatever --from said (hdhfhf_hdh219 on X)
+		tr, err := sessions.ReadTranscript(s, ask)
 		if err != nil {
 			return err
+		}
+		var notes []string
+		cut, first := 0, -1
+		for i, p := range tr.Parts {
+			if p.Cut > 0 && (p.Kind == "text" || p.Kind == "context") {
+				if cut++; first < 0 {
+					first = tr.From + i
+				}
+			}
+		}
+		if cut > 0 {
+			notes = append(notes, fmt.Sprintf("%d message(s) cut short, the first at %d (each part's cut is the characters left off); --full gives every message whole: %s", cut, first, how.Whole(s, first)+" --json"))
+		}
+		next := tr.Next()
+		if next > 0 {
+			notes = append(notes, "more from message "+strconv.Itoa(next)+": "+how.From(s, next)+" --json")
 		}
 		s.Path = tildePath(s.Path)
 		return writeJSON(w, struct {
 			Session    sessions.Session    `json:"session"`
 			Transcript sessions.Transcript `json:"transcript"`
-		}{s, tr})
+			// Next is the --from of the rest, when there is more
+			Next  int      `json:"next,omitempty"`
+			Notes []string `json:"notes,omitempty"`
+		}{s, tr, next, notes})
 	}
-	text, err := sessions.SessionText(s, sessions.ReadAsk{Find: o.find, From: o.from, MaxChars: o.most}, sessionsTextHow)
+	text, err := sessions.SessionText(s, ask, how)
 	if err != nil {
 		return err
 	}
@@ -252,15 +282,39 @@ func sessionsShowTo(w io.Writer, args []string) error {
 	return nil
 }
 
+// showHow is how show's text says to read on: the next read keeps the
+// flags this one was given (--max-chars, --full), and a message cut
+// short names --full.
+func showHow(o searchOpts) sessions.TextHow {
+	how := sessionsTextHow
+	var keep string
+	if o.most > 0 {
+		keep += " --max-chars " + strconv.Itoa(o.most)
+	}
+	if o.full {
+		keep += " --full"
+	}
+	how.From = func(s sessions.Session, n int) string {
+		return fmt.Sprintf("magpie sessions show %s --from %d%s", sessions.SessionRef(s), n, keep)
+	}
+	how.Whole = func(s sessions.Session, n int) string {
+		return fmt.Sprintf("magpie sessions show %s --from %d --full", sessions.SessionRef(s), n)
+	}
+	return how
+}
+
 // findSession is the session ref names: agent:id as search prints it,
 // or an id alone when one agent has it.
 func findSession(ref string) (sessions.Session, error) {
 	agent, id, ok := strings.Cut(ref, ":")
 	if ok && agent != "" && id != "" {
+		if a, err := sessions.AgentOf(agent); err == nil {
+			agent = a
+		}
 		if !sessions.Reads(agent) {
 			return sessions.Session{}, fmt.Errorf("%w: magpie sessions read on %s allows it", sessions.ErrNotRead, agent)
 		}
-		if s, found := sessions.Find(agent, id); found {
+		if s, found := sessions.FindOne(agent, id); found {
 			return s, nil
 		}
 		return sessions.Session{}, fmt.Errorf("no session %s (magpie sessions search finds them)", ref)
@@ -278,7 +332,7 @@ func findSession(ref string) (sessions.Session, error) {
 		if !sessions.Reads(have[0].Agent) {
 			return sessions.Session{}, sessions.ErrNotRead
 		}
-		if s, found := sessions.Find(have[0].Agent, have[0].ID); found {
+		if s, found := sessions.FindOne(have[0].Agent, have[0].ID); found {
 			return s, nil
 		}
 		return have[0], nil
@@ -292,14 +346,9 @@ func findSession(ref string) (sessions.Session, error) {
 
 // searchAgent is the agent typed, by id or name.
 func searchAgent(typed string) (string, error) {
-	names := agentNames()
-	if _, ok := names[typed]; ok || slices.Contains(sessions.Found(), typed) {
-		return typed, nil
+	id, err := sessions.AgentOf(typed)
+	if err != nil {
+		return "", fmt.Errorf("%w\n%s", err, sessionsSearchUsage)
 	}
-	for id, name := range names {
-		if strings.EqualFold(id, typed) || strings.EqualFold(name, typed) {
-			return id, nil
-		}
-	}
-	return "", fmt.Errorf("unknown agent %q (magpie sessions read lists them)\n%s", typed, sessionsSearchUsage)
+	return id, nil
 }

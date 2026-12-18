@@ -53,6 +53,14 @@ func KeepSecrets(in, here Provider, keyless bool) Provider {
 	if in.BalanceToken == "" {
 		in.BalanceToken = here.BalanceToken
 	}
+	if in.KeyBalanceAuth == nil {
+		// by KeyID: only the keys in has kept them (normalKeyBalanceAuth)
+		in.KeyBalanceAuth = maps.Clone(here.KeyBalanceAuth)
+	}
+	if in.KeyAccessKeys == nil {
+		// each key's own access key, by KeyID, likewise
+		in.KeyAccessKeys = maps.Clone(here.KeyAccessKeys)
+	}
 	if in.AccessKeyID == "" && in.SecretAccessKey == "" {
 		in.AccessKeyID, in.SecretAccessKey, in.SessionToken = here.AccessKeyID, here.SecretAccessKey, here.SessionToken
 	}

@@ -19,6 +19,7 @@ import (
 
 	"github.com/yetone/magpie/internal/catalog"
 	"github.com/yetone/magpie/internal/provider"
+	"github.com/yetone/magpie/internal/testenv"
 )
 
 // fake is an upstream that records what it got and replies with a script.
@@ -80,8 +81,8 @@ func setup(t *testing.T, proto provider.Protocol, f *fake) *httptest.Server {
 	t.Helper()
 	noRests()
 	t.Cleanup(noRests)
-	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
-	t.Setenv("XDG_CACHE_HOME", t.TempDir())
+	t.Setenv("XDG_CONFIG_HOME", testenv.TempDir(t))
+	t.Setenv("XDG_CACHE_HOME", testenv.TempDir(t))
 	up := httptest.NewServer(f)
 	t.Cleanup(up.Close)
 	p := provider.Provider{ID: "fake", Name: "Fake", Key: "k", Models: []string{"m1"}}
@@ -111,8 +112,11 @@ func noRests() {
 	restingUntil.renewAsked = nil
 	restingUntil.askedResting = nil
 	restingUntil.Unlock()
+	lacking.Lock()
+	lacking.m = nil
+	lacking.Unlock()
 	codexHolds.Lock()
-	codexHolds.m = nil
+	codexHolds.m, codexHolds.over = nil, nil
 	codexHolds.Unlock()
 	limitNotices.Lock()
 	limitNotices.m = map[string]LimitNotice{}
@@ -204,7 +208,8 @@ func TestAnthropicClientFallsBackFromChatToResponses(t *testing.T) {
 	if json.Unmarshal(f.chatBody, &chat) != nil || json.Unmarshal(f.responsesBody, &responses) != nil {
 		t.Fatalf("bad translated requests: chat=%s responses=%s", f.chatBody, f.responsesBody)
 	}
-	if chat["stream"] != true || responses["stream"] != true || responses["model"] != "m1" {
+	// asked whole on both, as the client asked (wholeAsAsked)
+	if chat["stream"] != false || responses["stream"] != false || responses["model"] != "m1" {
 		t.Errorf("requests: chat=%v responses=%v", chat, responses)
 	}
 	var out struct {
@@ -559,7 +564,7 @@ func TestChatClientAnthropicUpstream(t *testing.T) {
 	// the system prompt and the conversation so far are marked for caching
 	if !strings.Contains(string(f.got), `"system":[{"type":"text","text":"sys","cache_control":{"type":"ephemeral"}}]`) ||
 		!strings.Contains(string(f.got), `{"type":"text","text":"ls","cache_control":{"type":"ephemeral"}}`) ||
-		up["max_tokens"] != float64(50) || up["temperature"] != 0.2 || up["stream"] != true {
+		up["max_tokens"] != float64(50) || up["temperature"] != 0.2 || up["stream"] != false {
 		t.Errorf("upstream: %s", f.got)
 	}
 	if f.head.Get("x-api-key") != "k" || f.head.Get("anthropic-version") == "" {

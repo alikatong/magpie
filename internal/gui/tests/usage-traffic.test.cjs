@@ -52,10 +52,11 @@ function gatewayAt(state) {
   let frozen = null;
   return () => {
     if (state.mode === "elsewhere") return {};
-    if (state.mode === "idle") return { ...(frozen ||= { up: 0, down: 0 }), requests: 0 };
-    const ms = Date.now() - t0;
+    // Run the fixture clock faster than the browser to expose receipt-time estimates
+    const ms = (Date.now() - t0) * 2;
+    if (state.mode === "idle") return { ...(frozen ||= { up: 0, down: 0 }), sampled_ms: t0 + ms, requests: 0 };
     frozen = { up: ms * 1000, down: ms * 40 };
-    return { ...frozen, requests: 2 };
+    return { ...frozen, sampled_ms: t0 + ms, requests: 2 };
   };
 }
 
@@ -135,7 +136,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
             assert(down > 28e3 && down < 52e3, `down ${down} B/s, the gateway reads 40 KB/s`);
 
             // the chart's Traffic
-            const pill = p.locator("#ledMetric .opt").nth(4);
+            const pill = p.locator("#ledMetric .opt").nth(5);
             assert.equal((await pill.textContent()).trim(), w.traffic);
             await reader.click(p, pill);
             await p.locator("#ledChart svg rect.col").first().waitFor();
@@ -172,7 +173,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       await t.test(lang + " none", async () => {
         const { ctx, p, errors } = await open(browser, lang, 1180, false, { mode: "flowing", asked: 0 });
         try {
-          await reader.click(p, p.locator("#ledMetric .opt").nth(4));
+          await reader.click(p, p.locator("#ledMetric .opt").nth(5));
           assert.equal((await p.locator("#ledChart .none").textContent()).trim(), w.none);
           assert.deepEqual(errors, []);
         } finally {

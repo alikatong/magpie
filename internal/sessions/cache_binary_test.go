@@ -32,14 +32,15 @@ func richCache(t *testing.T) cacheFile {
 		Days: named[*day]{
 			{"2026-10-23", nil},
 			{"2026-10-24", &day{Models: named[Tokens]{{"a", tok}}, Active: 99, Hours: hours{hourEntry(3, 5), hourEntry(23, 1)}, Prompts: 2, Replies: 3,
-				Tools: named[int]{{"Bash", 4}, {"Read", 1}}, Skills: named[int]{{"pdf", 1}}}},
+				Tools: named[int]{{"Bash", 4}, {"Read", 1}}, Skills: named[int]{{"pdf", 1}}, Peaks: named[Tokens]{{"deepseek:a", tok}, {"ollama:a", Tokens{Output: 1}}}}},
 			{"2026-10-25", &day{}},
 		},
-		Entry: "claude-desktop", Msg: "msg_1", MsgModel: "m", MsgUse: tok, MsgDay: "2026-10-24", Model: "gpt-5.5", Total: &Tokens{Input: 8},
+		Entry: "claude-desktop", AgentOnly: &AgentOnly{Task: "t", TaskRead: true, SubMeta: &ccSubMeta{AgentType: "Explore"}, BuddyMsg: &BuddyMsg{Msg: "msg_1", MsgModel: "m", MsgUse: tok, MsgDay: "2026-10-24"}}, Model: "gpt-5.5",
 		Provider:  "openai",
-		StateMore: &StateMore{DBRevision: "rev", Named: "n", Convs: []string{"c1"}, Since: at, CodexSpawnNames: map[string]string{"a": "b"}},
+		StateMore: &StateMore{DBRevision: "rev", Named: "n", Convs: []string{"c1"}, Since: at, CodexSpawnNames: map[string]string{"a": "b"}, MsgAt: east},
 	}
-	files := map[string]*state{"/full": full, "/nil": nil, "/empty": {}, "/k\x00e\"y": {Agent: "codex", Size: 1}}
+	files := map[string]*state{"/full": full, "/nil": nil, "/empty": {}, "/k\x00e\"y": {Agent: "codex", Size: 1},
+		"/sub": {Agent: "claude", AgentOnly: &AgentOnly{Task: "look", TaskRead: true}}, "/buddy": {Agent: "workbuddy", AgentOnly: &AgentOnly{BuddyMsg: &BuddyMsg{Msg: "m"}}}}
 	for i := range 3000 {
 		files[fmt.Sprintf("/s/%04d.jsonl", i)] = &state{Size: int64(i), Cwd: strings.Repeat("d", i%300), Title: "t", Start: at, Last: at.Add(time.Duration(i) * time.Second),
 			Models: named[Tokens]{{"m", Tokens{Input: i}}}, Days: named[*day]{{"2026-10-24", &day{Models: named[Tokens]{{"m", Tokens{Input: i}}}}}}}
@@ -109,7 +110,7 @@ func TestCacheBinaryRefusesBadFiles(t *testing.T) {
 	if _, ok := decodeCache(all, "y"); ok {
 		t.Fatal("another zone was read")
 	}
-	small.Version--
+	small.Version = cacheBeforePeaks - 1
 	b.Reset()
 	encodeCache(&b, small)
 	if _, ok := decodeCache(b.Bytes(), "z"); ok {
@@ -138,8 +139,10 @@ func TestCacheBinaryKnowsEveryField(t *testing.T) {
 		v    any
 		want []string
 	}{
-		{state{}, []string{"Agent", "Codex", "parsePath", "Claude", "Head", "HeadSize", "CdRead", "ContentHash", "Size", "Mod", "Off", "ID", "CodexIdentity", "Cwd", "Title", "Start", "Last", "Models", "Days", "Entry", "Msg", "MsgModel", "MsgUse", "MsgDay", "Model", "Total", "Provider", "StateMore"}},
-		{day{}, []string{"Models", "Active", "Hours", "Prompts", "Replies", "Tools", "Skills"}},
+		{state{}, []string{"Agent", "Codex", "parsePath", "Claude", "Head", "HeadSize", "CdRead", "ContentHash", "Size", "Mod", "Off", "ID", "CodexIdentity", "Cwd", "Title", "Start", "Last", "Models", "Days", "Entry", "AgentOnly", "Model", "Provider", "StateMore"}},
+		{AgentOnly{}, []string{"Task", "TaskRead", "SubMeta", "BuddyMsg"}},
+		{BuddyMsg{}, []string{"Msg", "MsgModel", "MsgUse", "MsgDay"}},
+		{day{}, []string{"Models", "Active", "Hours", "Prompts", "Replies", "Tools", "Skills", "Peaks"}},
 		{Tokens{}, []string{"Input", "Output", "CacheRead", "CacheWrite", "CacheWrite1h"}},
 	} {
 		if got := fields(c.v); !slices.Equal(got, c.want) {

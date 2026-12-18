@@ -167,6 +167,10 @@ function drawMaskCard() {
   stat(t("Different values"), sum.distinct);
   stat(t("Requests"), sum.requests);
   if (sum.blocked) stat(t("Held back"), sum.blocked, "held");
+  if (sum.putBack || sum.notPutBack) {
+    stat(t("Put back"), sum.putBack ?? 0);
+    stat(t("Not put back"), sum.notPutBack ?? 0, sum.notPutBack ? "held" : "");
+  }
   nums.append(stats);
   const days = el("div", "msk-days");
   nums.append(days);
@@ -228,6 +232,12 @@ function maskChecked(sum) {
     const says = [];
     if (c.looked) says.push(t("{n} checked", { n: fmtN(c.looked) }), c.masked ? t("{n} masked", { n: fmtN(c.masked) }) : t("none to mask"));
     if (c.whole) says.push(t("{n} sent as written", { n: fmtN(c.whole) }));
+    // turns the local model hadn't read in time: the rules masked them
+    // alone, which only the log said (plugins#1749)
+    if (c.rules) {
+      says.push(t("{n} by the rules alone", { n: fmtN(c.rules) }));
+      b.title = t("The local model hadn't read these when their wait ran out, so the rules masked them alone");
+    }
     const tx = el("span", "tx");
     tx.append(el("span", "nm", who.name), el("span", "ct", says.join(" · ")));
     b.append(icon(who.icon || "generic"), tx);
@@ -536,7 +546,12 @@ function drawMaskList() {
     // and is in the list too
     const agents = [...new Set([...(sum?.agents || []), ...(sum?.checked || [])].map((a) => a.name))].filter((n) => n && n !== "other");
     pick("agent", "Every agent", "Agent", agents.map((n) => ({ v: n, name: maskWho(n, "agent").name })));
-    pick("provider", "Every provider", "Provider", (sum?.providers || []).map((p) => ({ v: p.name, name: maskWho(p.name, "provider").name })));
+    const pv = el("button", "sess-pick");
+    pv.type = "button";
+    const items = (sum?.providers || []).map((p) => ({ id: p.name, ...maskWho(p.name, "provider") }));
+    if (maskL.provider && !items.some((x) => x.id === maskL.provider)) items.unshift({ id: maskL.provider, ...maskWho(maskL.provider, "provider") });
+    provCombo("provPick", pv, { items, value: maskL.provider, all: "Every provider", head: "Provider", pick: (v) => maskNarrow({ provider: v || "" }) });
+    bar.append(pv);
     bar.append(maskQBox());
   }
   box.append(bar);
@@ -742,10 +757,15 @@ function maskOneOpen(key, r) {
       o.r = rec;
       drawMaskOne();
       const ps = (rec.values || []).map((x) => x.p);
+      // a read that failed (not magpie's 404 for a body it no longer
+      // holds) is said as such, never as a restart (#4045)
       const vals = ps.length ? api("masking/values", { ps }).then((x) => {
         for (const [p, v] of Object.entries(x?.values || {})) { o.vals.set(p, v); maskValues.set(p, v); }
-      }).catch(() => {}) : null;
-      const sent = api("masking/sent?key=" + key).then((x) => (typeof x?.body === "string" ? x.body : null), () => null);
+      }).catch(() => { o.unread = true; }) : null;
+      const sent = api("masking/sent?key=" + key).then((x) => (typeof x?.body === "string" ? x.body : null), (e) => {
+        if (e?.message !== "404 page not found") o.unread = true;
+        return null;
+      });
       return Promise.all([sent, vals]).then(([body]) => {
         if (maskO !== o) return;
         o.sent = body;
@@ -796,6 +816,9 @@ function drawMaskOne() {
   back.type = "button";
   back.append(svg("m9.5 3.5-4.5 4.5 4.5 4.5", 12, 1.7), el("span", "", t("Masking")));
   back.onclick = maskOneClose;
+  // the mouse's Back takes it, and Forward opens it again (backforward.js)
+  back.dataset.back = "";
+  back.forward = () => () => maskOneOpen(o.key, o.r);
   bar.append(back);
   if (r) bar.append(el("span", "msk-crumb", "/"), el("span", "msk-when", maskDayName(r.t) + " " + new Date(r.t).toLocaleTimeString(intlLang(), { hour: "2-digit", minute: "2-digit", second: "2-digit" })));
   bar.append(el("span", "grow"));
@@ -838,7 +861,10 @@ function drawMaskOne() {
 function maskSteps(r, o) {
   const ol = el("ol", "msk-steps");
   ol.setAttribute("aria-label", t("What happened"));
-  const memory = o.sent || o.vals.size || Object.keys(r.snips || {}).length;
+  // held: this run's memory has the record, so what its answer put back
+  // is known, none included, though Show request content keeps no text
+  // of it (masking.go)
+  const memory = o.sent || o.vals.size || Object.keys(r.snips || {}).length || r.held;
   const back = Object.values(r.back || {}).reduce((a, n) => a + n, 0);
   const by = [...new Set((r.values || []).map((x) => maskByName(x.b)))].join(", ");
   const a = maskWho(r.agent, "agent").name, p = r.provider ? maskWho(r.provider, "provider").name : t("A vendor");
@@ -982,17 +1008,58 @@ function maskContent(r, o, info) {
   const known = o.sent || o.vals.size;
   const views = [["here", t("Original")], ["vendor", t("What the vendor saw")], ["both", t("Side by side")]];
   const sg = segs(views, o.view, (v) => { o.view = v; drawMaskOne(); });
-  if (!known && o.sent !== undefined) for (const b of sg.querySelectorAll("button")) if (!b.getAttribute("aria-pressed") || b.getAttribute("aria-pressed") === "false") b.disabled = true;
+  // without the request's text: what is gone and why, said once under the
+  // choices and as the title of each one that can't be had (#4045). After
+  // a restart nothing of the text is left, by design: the record on disk
+  // never holds it (maskrec), so no folder or volume brings it back
+  // (brianeee2 on X, in Docker). A request held back sent nothing, and its
+  // card says so.
+  const snips = o.leaves || o.sent === undefined ? null : maskSnipTexts(r);
+  // Show request content off (in gateway mode unless turned on) keeps
+  // none of it: said as the context card says it (ctxtext.js), never as
+  // a restart (rigentei on X, magpie in Docker)
+  const hidden = !!r.hidden && !known && !r.blocked;
+  const gone = !snips || r.blocked ? ""
+    : hidden ? (gatewayMode ? t("magpie keeps none of what requests said") : t("Show request content is off in Settings › Privacy: magpie keeps none of what requests said"))
+    : o.unread && !known ? t("magpie couldn't read this request's text or its values just now, so only what the vendor saw can be shown.")
+    : snips.length ? (o.vals.size
+      ? t("This request's whole text is no longer in memory: magpie keeps it for the newest requests only. The lines around each value are still here.")
+      : t("What was written is kept in memory only, and magpie has restarted since. Still here: each value's kind, length and first characters, and the line around each placeholder as the vendor got it."))
+    : t("This request's text and the values masked in it were kept in memory only, never on disk, and magpie has restarted since. The record keeps each value's kind, length and first characters.");
+  if (!known && o.sent !== undefined) for (const b of sg.querySelectorAll("button")) if (!b.getAttribute("aria-pressed") || b.getAttribute("aria-pressed") === "false") {
+    b.disabled = true;
+    if (gone) b.title = gone;
+  }
   head.append(sg);
   sec.append(head);
   const view = known || o.sent === undefined ? o.view : "vendor";
   if (o.sent === undefined) return sec.append(el("div", "msk-none", t("Loading…"))), sec;
+  if (gone) {
+    const p = sec.appendChild(el("p", "msk-gone", gone));
+    if (hidden && !gatewayMode) {
+      const go = el("button", "text", t("Settings › Privacy"));
+      go.type = "button";
+      go.onclick = (e) => openSettingsAt(e, "privacy", "#hideRequestTextRow");
+      p.append(" ", go);
+    }
+  }
 
+  // the values read off an image the request carried: no text of it has
+  // their placeholders, which were drawn in the image's boxes, so they are
+  // one item of their own, each as written here and as the vendor got
+  // it, beside the images as they went (rigentei on X)
+  const imgPs = (r.values || []).filter((x) => x.img && x.p && x.a !== "warn" && x.a !== "unread").map((x) => x.p);
+  const pics = imgPs.length && o.leaves ? maskPics(o.leaves) : new Map();
+  const imgItem = imgPs.length && (known || pics.size) ? { img: imgPs, pics: [...pics.values()] } : null;
   let items;
   if (o.leaves) {
     items = [];
     let fold = null;
     for (const l of o.leaves) {
+      if (pics.has(l)) {
+        if (imgItem && !items.includes(imgItem)) { fold = null; items.push(imgItem); }
+        continue;
+      }
       const changed = [...maskMatches(l.text, info)].some((m) => info.has(m[0]));
       if (changed) { fold = null; items.push({ leaf: l }); continue; }
       if (!fold) items.push(fold = { fold: [] });
@@ -1001,16 +1068,9 @@ function maskContent(r, o, info) {
   } else {
     // only the lines around each value are left, while memory has the
     // record: the request's whole text was in memory, and is no longer
-    items = maskSnipTexts(r).map((text) => ({ leaf: { path: "", role: "", text } }));
-    if (items.length && !r.blocked) sec.append(el("p", "msk-gone", o.vals.size
-      ? t("This request's whole text is no longer in memory: magpie keeps it for the newest requests only. The lines around each value are still here.")
-      : t("What was written is kept in memory only, and magpie has restarted since. Still here: each value's kind, length and first characters, and the line around each placeholder as the vendor got it.")));
-    // after a restart nothing of the text is left, by design: the record on
-    // disk never holds it (maskrec), so no folder or volume brings it back
-    // (brianeee2 on X, in Docker). A request held back sent nothing, and
-    // its card says so.
-    else if (!items.length && !r.blocked) sec.append(el("p", "msk-gone", t("This request's text and the values masked in it were kept in memory only, never on disk, and magpie has restarted since. The record keeps each value's kind, length and first characters.")));
+    items = snips.map((text) => ({ leaf: { path: "", role: "", text } }));
   }
+  if (imgItem && !items.includes(imgItem)) items.unshift(imgItem);
   const list = el("div", "msk-msgs" + (view === "both" ? " both" : ""));
   if (view === "both") {
     const cols = el("div", "msk-cols");
@@ -1024,7 +1084,7 @@ function maskContent(r, o, info) {
       const b = el("button", "msk-foldb");
       b.type = "button";
       b.setAttribute("aria-expanded", String(o.open.has(i)));
-      b.append(svg(CHEV_R, 10, 1.8), el("span", "", t(it.fold.length === 1 ? "1 part unchanged" : "{n} parts unchanged", { n: fmtN(it.fold.length) })), el("span", "msk-size", fmtBytes(size)));
+      b.append(el("span", "", t(it.fold.length === 1 ? "1 part unchanged" : "{n} parts unchanged", { n: fmtN(it.fold.length) })), svg(CHEV_R, 10, 1.8), el("span", "msk-size", fmtBytes(size)));
       b.onclick = () => { if (o.open.has(i)) o.open.delete(i); else o.open.add(i); drawMaskOne(); };
       f.append(b);
       if (o.open.has(i)) {
@@ -1039,6 +1099,7 @@ function maskContent(r, o, info) {
       }
       return list.append(f);
     }
+    if (it.img) return list.append(maskImageItem(it, view, o, info));
     const l = it.leaf, m = el("div", "msk-msg");
     const n = [...maskMatches(l.text, info)].filter((x) => info.has(x[0])).length;
     const mh = el("div", "msk-mhead");
@@ -1072,6 +1133,57 @@ function maskContent(r, o, info) {
   return sec;
 }
 
+// maskPics: the images among a request's leaves, each as the data: URL
+// to show it by: one written as such (Chat, Responses), or the base64 of
+// Anthropic's source.data and Gemini's inlineData.data with its type
+// beside it
+const MASK_PIC = /^data:image\/(png|jpeg|gif|webp);base64,/;
+function maskPics(leaves) {
+  const out = new Map(), byPath = new Map(leaves.map((l) => [l.path, l.text]));
+  for (const l of leaves) {
+    if (MASK_PIC.test(l.text)) { out.set(l, l.text); continue; }
+    const m = /^(.*\.(?:source|inlineData|inline_data))\.data$/.exec(l.path);
+    if (!m || l.text.length < 64) continue;
+    const type = byPath.get(m[1] + ".media_type") || byPath.get(m[1] + ".mimeType") || byPath.get(m[1] + ".mime_type") || "";
+    if (/^image\/(png|jpeg|gif|webp)$/.test(type)) out.set(l, "data:" + type + ";base64," + l.text);
+  }
+  return out;
+}
+// maskImageItem: the values found in images, as written here and as the
+// vendor got them, its placeholders drawn where each value was, with the
+// images as they went under the vendor's side
+function maskImageItem(it, view, o, info) {
+  const m = el("div", "msk-msg msk-imgmsg");
+  const mh = el("div", "msk-mhead");
+  mh.append(el("span", "msk-role", t("Text in images")), el("span", "grow"), el("span", "msk-count", t(it.img.length === 1 ? "1 value" : "{n} values", { n: fmtN(it.img.length) })));
+  m.append(mh);
+  const col = (here) => {
+    const c = el("div", "msk-text");
+    it.img.forEach((p, i) => {
+      if (i) c.append(document.createTextNode("  "));
+      maskInk(c, p, here, o, info);
+    });
+    if (!here && it.pics.length) {
+      const row = el("div", "msk-pics");
+      for (const src of it.pics.slice(0, 4)) {
+        const img = el("img", "msk-pic");
+        img.alt = t("Image");
+        img.decoding = "async";
+        img.src = src;
+        row.append(img);
+      }
+      if (it.pics.length > 4) row.append(el("span", "msk-gap", t("{n} more", { n: fmtN(it.pics.length - 4) })));
+      c.append(row);
+    }
+    return c;
+  };
+  const body = el("div", "msk-mbody");
+  if (view === "both") body.append(col(true), col(false));
+  else body.append(col(view === "here"));
+  m.append(body);
+  return m;
+}
+
 // maskHow: each value, what it became, who found it, where it was, and
 // how often the answer had it put back; picked, its places light up
 function maskHow(r, o, info) {
@@ -1086,7 +1198,7 @@ function maskHow(r, o, info) {
     w.add(l.path);
     where.set(m[0], w);
   }
-  const memory = o.sent || o.vals.size;
+  const memory = o.sent || o.vals.size || r.held;
   for (const x of vs) {
     const b = el("button", "msk-val");
     b.type = "button";
@@ -1097,15 +1209,25 @@ function maskHow(r, o, info) {
     top.append(maskDot(x.k), el("span", "msk-vk", maskKindName(x.k)), el("span", "grow"));
     if (x.a === "warn") top.append(el("span", "mr-act warn", t("Sent as written")));
     else if (x.a === "block") top.append(el("span", "mr-act block", t("Held back")));
+    // an image whose text couldn't be read on this computer went as it
+    // was: no value, nothing to show but how many
+    else if (x.a === "unread") top.append(el("span", "mr-act warn", t("Image unread")));
     top.append(el("span", "msk-vx", "×" + fmtN(x.n || 1)));
+    if (x.a === "unread") {
+      b.append(top);
+      b.disabled = true;
+      aside.append(b);
+      continue;
+    }
     const v = o.vals.get(x.p), shown = o.pick === x.p && typeof v === "string" ? v : maskShape(x.h, x.l);
     const mid = el("div", "msk-vmid");
-    mid.append(el("span", "msk-vshown", shown), svg("M1 8h11M9 5l3 3-3 3", 12, 1.3), el("span", "msk-vph", x.a === "warn" ? t("as written") : x.p));
+    mid.append(el("span", "msk-vshown", shown), svg("M1 8h11M9 5l3 3-3 3", 12, 1.3), el("span", "msk-vph", x.a === "warn" ? t("as written") : x.img && !where.has(x.p) ? t("covered in the image") : x.p));
     const meta = el("dl", "msk-vmeta");
     const add = (k, val) => meta.append(el("dt", "", k), el("dd", "", val));
     add(t("Found by"), maskByName(x.b));
     const w = [...(where.get(x.p) || [])];
     if (w.length) add(t("Where"), w[0] + (w.length > 1 ? " +" + (w.length - 1) : ""));
+    else if (x.img) add(t("Where"), t("In an image"));
     const n = r.back?.[x.p] || 0;
     add(t("In the answer"), n ? t(n === 1 ? "Put back 1" : "Put back {n}", { n: fmtN(n) }) : r.blocked ? "—" : memory || r.back ? t("Not named") : t("Not known after a restart"));
     b.append(top, mid, meta);

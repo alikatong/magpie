@@ -216,6 +216,7 @@ func UploadAsset(id string, body []byte, t string) (*Asset, error) {
 	}
 	kept = true
 	blobs.Store(aid, id)
+	assetsChanged(id)
 	return &a, nil
 }
 
@@ -261,6 +262,7 @@ func DeleteAsset(id, aid string) (deleted bool, err error) {
 		return false, err
 	}
 	blobs.Delete(aid)
+	assetsChanged(id)
 	if err := os.Remove(assetPath(id, aid)); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return true, err
 	}
@@ -303,6 +305,15 @@ func BlobFile(aid string) (string, *Asset, error) {
 
 // blobIn is asset aid in artifact id, if its index lists it and its
 // file is there.
+// AssetFile is BlobFile for an asset of artifact id alone: another
+// artifact's asset, at the same id, is not found.
+func AssetFile(id, aid string) (string, *Asset, error) {
+	if !ValidID(id) || !ValidAssetID(aid) {
+		return "", nil, ErrNotFound
+	}
+	return blobIn(id, aid)
+}
+
 func blobIn(id, aid string) (string, *Asset, error) {
 	list, err := readAssets(id)
 	if err != nil {

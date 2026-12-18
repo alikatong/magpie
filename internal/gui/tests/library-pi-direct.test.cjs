@@ -11,6 +11,7 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs/promises");
 const path = require("node:path");
 const { test } = require("node:test");
+const { expectStatus, openLibTab } = require("./reader.cjs");
 const { chromium, webkit } = require("playwright");
 
 const assets = path.resolve(__dirname, "../assets");
@@ -145,7 +146,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         await page.goto("http://magpie.test/");
         await page.locator('button[data-view="library"]').click();
         const v = page.locator("#view-library");
-        await v.locator(".lib-tabs").getByText(w.tab, { exact: true }).click();
+        await openLibTab(page, w.tab);
         const mk = v.locator('.mk[data-market="pi"]');
         await mk.locator('.mk-card[data-id="npm:pi-mcp-adapter"]').waitFor();
         const find = mk.locator('input[data-lib="market-pi"]');
@@ -167,8 +168,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         assert((await menu.textContent()).includes(w.into), await menu.textContent());
         assert.deepEqual(await menu.locator(".pm-item .pm-name").allTextContents(), ["Pi", "Pi · WSL Ubuntu"]);
         await menu.locator(".pm-item").first().click();
-        await page.waitForFunction((want) => document.querySelector("#status").textContent === want, w.done).catch(() => {});
-        assert.equal(await page.locator("#status").textContent(), w.done);
+        await expectStatus(page, w.done);
         await v.locator(".lib-list.lib-pi").nth(0).locator('.lib-pi-row[data-id="npm:pi-rename"]').waitFor();
         // Pi has it now: Install goes to Ubuntu alone, no menu
         assert.equal(await named.locator(".mk-add").textContent(), w.install);
@@ -182,8 +182,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         await repo.locator(".mk-add").click();
         await menu.locator(".pm-item").first().waitFor();
         await menu.locator(".pm-item").nth(1).click();
-        await page.waitForFunction((want) => document.querySelector("#status").textContent === want, w.pending).catch(() => {});
-        assert.equal(await page.locator("#status").textContent(), w.pending);
+        await expectStatus(page, w.pending);
         await v.locator(".lib-list.lib-pi").nth(1).locator('.lib-pi-row[data-id="https://github.com/ShaneLevs/pi-rename"]').waitFor();
         // Ubuntu has it by its address; Pi, which has it from npm, still lacks it
         assert.match(await repo.getAttribute("class"), /\bhave\b/);

@@ -5,10 +5,11 @@
 // WebSocket. Ticked it saves auto; one set on from the CLI opens ticked
 // and keeps on; unticked it saves off. One without a Responses URL and a
 // signed-in account show none, and their Save sends none. KawaiiZapic on
-// X, then the owner: OpenAI's own API and a relay at an https address go
-// over it unset, so their row opens ticked with Advanced shut, unticked
-// saves off and ticked again saves unset; plain http and another magpie
-// open unticked. Every language, wide and narrow.
+// X: OpenAI's own API goes over it unset, so its row opens ticked with
+// Advanced shut, unticked saves off and ticked again saves unset. #10309:
+// a relay at an https address opens unticked with Advanced shut, as plain
+// http and another magpie do; ticked it saves auto. Every language, wide
+// and narrow.
 const assert = require("node:assert/strict");
 const fs = require("node:fs/promises");
 const path = require("node:path");
@@ -27,6 +28,8 @@ const remote = { ...base, id: "office", name: "Office Magpie", preset: "remote-m
 const kept = { ...base, id: "kept", name: "Kept Hub", responses: "https://kept.example/v1", takesSocket: true, socket: "on" };
 const oai = { ...base, id: "oai", name: "OpenAI Key", responses: "https://api.openai.com/v1", takesSocket: true, socket: "" };
 const chat = { ...base, id: "chat", name: "Chat Hub", chat: "https://chat.example/v1", takesSocket: false };
+// Mistral's Responses API has no socket (provider.TakesSocket)
+const mistral = { ...base, id: "mistral", name: "Mistral", preset: "mistral", chat: "https://api.mistral.ai/v1", responses: "https://api.mistral.ai/v1", takesSocket: false, socket: "" };
 const codex = {
   id: "codex", name: "Codex", icon: "codex-color", chat: "", responses: "", anthropic: "", catalog: "",
   models: [{ id: "gpt-6", name: "GPT-6", on: true }], agents: [], fallback: [], headers: {}, keyList: [],
@@ -35,7 +38,7 @@ const codex = {
 };
 
 function serve(lang, posts) {
-  const providers = { providers: [relay, secure, remote, kept, oai, chat, codex], presets: [], excluded: [], gateway: { running: true, window: true } };
+  const providers = { providers: [relay, secure, remote, kept, oai, chat, mistral, codex], presets: [], excluded: [], gateway: { running: true, window: true } };
   const state = { agents: [], profiles: [], settings: { lang, theme: "light" } };
   return async (route) => {
     const url = new URL(route.request().url());
@@ -136,11 +139,11 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         await box(page, w).uncheck();
         saved = await save(page, posts, w);
         assert.equal(saved.body.id, "kept");
-        assert.equal(saved.body.socket, "off", "at https, unset would be the socket again");
+        assert.equal(saved.body.socket, "", "a relay's unset is HTTP alone (#10309)");
         assert.deepEqual(errors, []);
       });
 
-      for (const [name, id] of [["OpenAI Key", "oai"], ["Secure Hub", "secure"]]) {
+      for (const [name, id] of [["OpenAI Key", "oai"]]) {
         test(`${engine} ${lang} ${width}: ${name} opens ticked, saves off unticked and unset ticked again`, async (t) => {
           const { page, errors, posts, w } = await open(t, name);
           assert.equal(await adv(page).evaluate((d) => d.open), false, "Advanced stays shut for a default");
@@ -164,6 +167,28 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         });
       }
 
+      test(`${engine} ${lang} ${width}: a relay at https opens unticked, saves auto ticked and unset unticked again`, async (t) => {
+        const { page, errors, posts, w } = await open(t, "Secure Hub");
+        assert.equal(await adv(page).evaluate((d) => d.open), false, "Advanced stays shut for a default");
+        await unfold(page);
+        await box(page, w).scrollIntoViewIfNeeded();
+        assert.equal(await box(page, w).isChecked(), false, "a relay's turns go over HTTP unset (#10309)");
+        await box(page, w).check();
+        let saved = await save(page, posts, w);
+        assert.equal(saved.body.id, "secure");
+        assert.equal(saved.body.socket, "auto");
+        await page.locator(".editor .bar").waitFor({ state: "detached" });
+        await page.locator(".row.provider", { hasText: "Secure Hub" }).click();
+        await page.locator(".editor .bar").waitFor();
+        await unfold(page);
+        await box(page, w).scrollIntoViewIfNeeded();
+        await box(page, w).check();
+        await box(page, w).uncheck();
+        saved = await save(page, posts, w);
+        assert.equal(saved.body.socket, "");
+        assert.deepEqual(errors, []);
+      });
+
       test(`${engine} ${lang} ${width}: another magpie opens unticked and saves unset`, async (t) => {
         const { page, errors, posts, w } = await open(t, "Office Magpie");
         await unfold(page);
@@ -175,11 +200,19 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         assert.deepEqual(errors, []);
       });
 
-      test(`${engine} ${lang} ${width}: a provider without a Responses URL and a sign-in have no row, nor send one`, async (t) => {
+      test(`${engine} ${lang} ${width}: a provider without a Responses URL, Mistral's and a sign-in have no row, nor send one`, async (t) => {
         {
           const { page, errors, posts, w } = await open(t, "Chat Hub");
           await unfold(page);
           assert.equal(await row(page, w).isVisible(), false);
+          const saved = await save(page, posts, w);
+          assert.equal("socket" in saved.body, false, `sent: ${JSON.stringify(saved.body)}`);
+          assert.deepEqual(errors, []);
+        }
+        {
+          const { page, errors, posts, w } = await open(t, "Mistral");
+          await unfold(page);
+          assert.equal(await row(page, w).isVisible(), false, "Mistral's Responses API has no socket");
           const saved = await save(page, posts, w);
           assert.equal("socket" in saved.body, false, `sent: ${JSON.stringify(saved.body)}`);
           assert.deepEqual(errors, []);

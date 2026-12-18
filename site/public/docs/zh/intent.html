@@ -219,10 +219,10 @@ magpie group rule rm coder 2</pre>
     </figure>
 
     <h2 id="prompt"><a class="anchor" href="#prompt">意图判断模型看到什么</a></h2>
-    <p>下面就是完整的请求，此外不发送任何内容。系统消息是固定的；用户消息按第 2 步收集的顺序（也就是规则顺序）列出你的意图：</p>
+    <p>下面就是完整的请求，此外不发送任何内容。系统消息是 magpie 自带的，除非分组写了自己的提示词（见<a href="#own">下文</a>）；用户消息按第 2 步收集的顺序（也就是规则顺序）列出你的意图：</p>
     <div class="code">
       <span class="lang">System</span>
-      <pre class="wrapped">You route a user's message to a coding assistant by what it asks for. Given numbered kinds of request and the user's message, answer with the number of the kind the message is, or 0 if it is none of them. Answer with the number only.</pre>
+      <pre class="wrapped">You sort a user's message, sent to an AI assistant, into one of several kinds. Given numbered kinds and the user's message, answer with the number of the kind that fits the message best. The kinds may be topics, or levels such as how hard or how big a request is; when they are levels, every message has one, a greeting or a question about the assistant included. Answer 0 only when the message is plainly none of the kinds. Answer with the number only.</pre>
     </div>
     <div class="code">
       <span class="lang">User</span>
@@ -235,15 +235,25 @@ The user's message:
 Write unit tests for the parseTokens function and fix any that fail.
 &lt;/message&gt;
 
-The number of its kind (0 for none):</pre>
+The number of the kind that fits it best (0 only if none does):</pre>
     </div>
     <ul>
       <li><b>只发你最新的一条消息。</b>magpie 只发送最后一条用户消息里的文字部分：不含之前的轮次、系统提示词、工具定义或文件。</li>
-      <li><b>不发送图片。</b>只有图片的消息没有文字可判断，所有意图都不命中。想按图片路由，请用规则的<span class="ui">带图片</span>条件。</li>
+      <li><b>图片只报张数，不发送。</b>消息带图时，只告诉判断模型有几张：只有图片的消息没有文字可判断，所有意图都不命中。想按图片路由，请用规则的<span class="ui">带图片</span>条件。想让判断模型看图，把<span class="ui">高级 › 图像</span>设为<span class="ui">附一张小图</span>，或运行 <code>magpie group set &lt;group&gt; classify-image=yes</code>：能看图的判断模型还会看到消息的第一张图，长边缩到 384 px，以低细节 JPEG 发给它的服务商。不能看图的模型、以链接发送的图片和决策模型（Jev）仍只知道张数。默认关闭，别人分享给你的分组里也是关闭的。</li>
       <li><b>去掉 Agent 插入的提醒。</b>Claude Code 附加在消息里的 <code>&lt;system-reminder&gt;…&lt;/system-reminder&gt;</code> 会被去掉；Agent 放在同一条消息里的其他文字会保留。</li>
       <li><b>长消息会截短。</b>超过 4000 个字符时，保留前 3000 个和后 1000 个，中间用 <code>…</code> 连接。请求想做什么，一般在开头和结尾都能看出来。</li>
       <li><b>请求参数。</b>OpenAI 格式的 chat completion，不流式，<code>temperature 0</code>，<code>max_tokens 2048</code>，User-Agent 为 <code>magpie-router/1</code>。magpie 知道判断模型支持哪些推理档位时，会要最低的一档：支持 <code>none</code> 就用 <code>none</code>，否则用它最低的档位（比如 <code>low</code>）；不知道档位时不传，由厂商默认。magpie 会像处理其他请求一样把它转换成判断模型所属供应商的协议，所以 Anthropic、Gemini 等模型也能用。</li>
     </ul>
+
+    <h3 id="own">用自己的提示词</h3>
+    <p>如果 magpie 自带的系统消息让意图判断模型对你的意图判断失准，可以给分组写自己的提示词：在分组编辑器里展开<span class="ui">高级</span>，填写<span class="ui">意图判断提示词</span>（有规则设了意图时才显示），或运行 <code>magpie group set &lt;分组&gt; classify-prompt="…"</code>。它取代 magpie 自带的说明，magpie 只在后面补上如何作答：</p>
+    <div class="code">
+      <span class="lang">System</span>
+      <pre class="wrapped">&lt;你的提示词&gt;
+
+The user's message comes with numbered kinds. Answer with the number of the kind the message is by the instructions above, or 0 when it is none of them. Answer with the number only.</pre>
+    </div>
+    <p>意图仍按编号列出，用户消息以 <code>The number of its kind (0 for none):</code> 结尾。决策模型（Jev）也按你的提示词判断。最多 4,000 字；留空即恢复 magpie 自带的。改了提示词后会重新询问，不沿用旧提示词下的答案；分享分组时提示词随分组一起分享。</p>
 
     <h2 id="failures"><a class="anchor" href="#failures">判断不出来时</a></h2>
     <p>意图判断模型只是辅助，不是关卡。它出什么问题，这一轮都照常有回答，只是带意图的规则不命中。</p>
@@ -355,7 +365,7 @@ The number of its kind (0 for none):</pre>
     <p>不会。保存后从下一轮开始生效。如果决定当前这一轮的规则被删除了，或者改成发往别的模型，这一轮会留在原处直到结束，路由记录里写着规则等下一轮再判断。</p>
 
     <h3>判断模型可以是一个路由组吗？可以是组里的成员吗？</h3>
-    <p>不能是路由组：它必须是单个模型（<code>provider/model</code>），保存时 magpie 会校验。它可以是 magpie 里的任何模型，包括组里的成员、订阅里的模型或本地模型。</p>
+    <p>可以。填 <code>provider/model</code> 选一个模型，组里的成员也行；填 <code>group/&lt;id&gt;</code> 选另一个路由组，它须已存在、没有隐藏也没有停用，聊天组也可以拿纯决策组当分类器。组不能给自己分类。</p>
 
     <h3>可以用推理模型吗？</h3>
     <p>可以，只要它能在设定的超时时间内回答（默认 15 秒）。magpie 会要它最低的推理档位（有 <code>none</code> 用 <code>none</code>，否则用最低一档），并留 2048 个 token，思考不会挤掉答案。不过小而快的模型仍是更好的选择：更便宜，而且每一轮都要等它。</p>

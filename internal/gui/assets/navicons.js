@@ -5,7 +5,7 @@
 // The sections a page's list is cut into, by tab id: a section none of whose
 // tabs shows has no name (app.js navSubs), as does a list of one section.
 window.NAV_SUB_GROUPS = {
-  library: { instructions: "Every agent", memory: "Every agent", mcp: "Every agent", skills: "Every agent", hooks: "Every agent", env: "Every agent", subagents: "Every agent", commands: "Every agent", rules: "Every agent", plugins: "One agent", pi: "One agent", rtk: "magpie", bili: "magpie" },
+  library: { instructions: "Every agent", memory: "Every agent", mcp: "Every agent", skills: "Every agent", hooks: "Every agent", env: "Every agent", subagents: "Every agent", commands: "Every agent", rules: "Every agent", plugins: "One agent", pi: "One agent", omp: "One agent", rtk: "magpie", bili: "magpie", ctxmode: "magpie" },
 };
 // a tab's mark in its row: a glyph, or an agent's logo drawn as one, a
 // mask in the row's ink (a colour logo too: the owner, 11-23, a coloured
@@ -48,6 +48,35 @@ window.navFoldRows = (at, folds, shut) => {
     r.setAttribute("aria-expanded", String(!shut));
   }
 };
+// the list's rows changed while it unrolls: it unrolls on to their height
+// now, not the one it had when it began. Library's tabs drop from a dozen
+// to three once the library is read with no agent here, and the list held
+// the dozen's height, empty, until it was done (chen on Discord). Rows gone
+// fold it at once, so no frame of it is taller than its rows. Watched here,
+// since the lists are drawn again (app.js navSubs) once this file has come
+const navSubOpening = (a) => a.playState === "running" && (a.id === "nav-sub-open" || a.effect?.getKeyframes()[0]?.height === "0px");
+window.navSubRefit = (box) => {
+  const a = box.getAnimations().find(navSubOpening);
+  if (!a) return;
+  const cs = getComputedStyle(box), keys = a.effect.getKeyframes();
+  const from = { height: box.getBoundingClientRect().height + "px", marginTop: cs.marginTop, marginBottom: cs.marginBottom, opacity: cs.opacity };
+  const d = a.effect.getComputedTiming().duration || 0, at = a.currentTime || 0;
+  a.cancel();
+  const end = getComputedStyle(box), h = box.offsetHeight;
+  if (h <= parseFloat(from.height) || d - at < 16) { box.classList.remove("moving"); return; }
+  // the same rows' height: it goes on as it was; else on from here to theirs
+  const same = keys.at(-1)?.height === h + "px";
+  const n = same ? box.animate(keys, { id: "nav-sub-open", duration: d, easing: NAV_EASE })
+    : box.animate([from, { height: h + "px", marginTop: end.marginTop, marginBottom: end.marginBottom, opacity: 1 }], { id: "nav-sub-open", duration: d - at, easing: NAV_EASE });
+  if (same) n.currentTime = at;
+  n.finished.then(() => box.classList.remove("moving"), () => {});
+};
+{
+  const side = document.getElementById("side");
+  if (side) new MutationObserver((recs) => {
+    for (const box of new Set(recs.map((r) => r.target).filter((x) => x.classList?.contains("nav-sub") && !x.classList.contains("leaving")))) window.navSubRefit(box);
+  }).observe(side, { childList: true, subtree: true });
+}
 // v's row clicked: folded or unfolded when its list is the one there, else false
 window.navFold = (v) => {
   const r = v === "settings" ? $("#prefs") : $(`#nav button[data-view="${v}"]`);
@@ -77,7 +106,11 @@ window.NAV_SUB_IC = {
     rules: "M4 2.5h8v11H4z M6 5.5h4 M6 8h4 M6 10.8l1 1 2-2",
     rtk: "M2.5 3.5h11v9h-11z M5 6.5l1.5 1.5L5 9.5 M8.5 9.5h2.5",
     bili: "M8 2v4 M6 4.2 8 6l2-1.8 M8 14v-4 M6 11.8 8 10l2 1.8 M3 8h10",
+    // a box letting one line out: context-mode keeping tool output aside,
+    // the mark its card has (the library's client.js GLYPH.sandbox)
+    ctxmode: "M3 2.5h10v7H3z M8 9.5v4 M6.3 11.8 8 13.5l1.7-1.7",
     pi: { icon: "pi" },
+    omp: { icon: "omp" },
   },
   usage: {
     usage: "M3.5 12.25V8.25 M6.5 12.25V3.75 M9.5 12.25v-3 M12.5 12.25V6.25",

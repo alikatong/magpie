@@ -23,7 +23,11 @@ func pageHome(t *testing.T) {
 	sessionHome(t)
 	sessions.Reset()
 	catalog.Reset()
-	t.Cleanup(func() { sessions.Reset(); catalog.Reset() })
+	// a page's last read can start a write of its chunks into the HOME's
+	// .cache/magpie; it ends before TempDir's cleanup removes the folder
+	// (registered after it, so run before it), or the removal finds the
+	// folder not empty (#4390)
+	t.Cleanup(func() { requestDiskSaves.Wait(); sessions.Reset(); catalog.Reset() })
 	os.MkdirAll(filepath.Dir(catalog.CachePath()), 0700)
 	os.WriteFile(catalog.CachePath(), []byte(`{"openai":{"id":"openai","models":{"m":{"id":"m","cost":{"input":2,"output":8,"cache_read":0.5,"cache_write":2.5}}}}}`), 0600)
 }
@@ -262,10 +266,13 @@ func TestQueryPageSourceAndIdentityInvalidation(t *testing.T) {
 	os.WriteFile(catalog.CachePath(), []byte(strings.Replace(string(b), `"input":2`, `"input":9`, 1)), 0600)
 	catalog.Reset()
 	check(3, "", false)
+	// a session file gone on its own keeps what its calls spent
+	// (kept_gone.go), with no account: the gateway's line and the two
+	// calls alike
 	os.Remove(path)
-	check(1, "", false)
+	check(3, "", false)
 	os.Remove(Path())
-	check(0, "", false)
+	check(2, "", false)
 }
 
 // One model at two providers is ranked once at each, with each one's own
@@ -311,6 +318,37 @@ func TestRequestPageRanksModelAtEachProvider(t *testing.T) {
 				t.Fatalf("the provider and model picked no longer filter the requests: %d", page.Total)
 			}
 		})
+	}
+	// Filtering by provider alone keeps only that provider's models in modelAt
+	// (not every other provider or local sessions). Filtering by model alone
+	// compares that model across providers.
+	for _, tc := range []struct {
+		name string
+		f    Filter
+		want []string
+	}{
+		{"provider only", Filter{Provider: "zcode"}, []string{ModelAtKey("zcode", "glm-5.3"), ModelAtKey("zcode", "kimi-k3")}},
+		{"model only", Filter{Model: "glm-5.3"}, []string{ModelAtKey("zhipu", "glm-5.3"), ModelAtKey("zcode", "glm-5.3")}},
+	} {
+		for path, page := range map[string]RequestPage{
+			"compact": buildRequestPage(Today, tc.f, 0, 100, gateway, nil),
+			"ledger":  pageFromLedger(Today, tc.f, 0, 100, all),
+		} {
+			t.Run(tc.name+"/"+path, func(t *testing.T) {
+				got := map[string]bool{}
+				for _, s := range page.By["modelAt"] {
+					got[s.ID] = true
+				}
+				if len(got) != len(tc.want) {
+					t.Fatalf("modelAt = %+v, want keys %v", page.By["modelAt"], tc.want)
+				}
+				for _, k := range tc.want {
+					if !got[k] {
+						t.Fatalf("modelAt missing %q: %+v", k, page.By["modelAt"])
+					}
+				}
+			})
+		}
 	}
 }
 

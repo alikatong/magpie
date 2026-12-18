@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -63,16 +64,128 @@ func (l *Library) instrSet(id string) *InstrSet {
 
 func (l *Library) hasSet(id string) bool { return id == defaultSet || l.instrSet(id) != nil }
 
-// active is the set the agents get.
-func (l *Library) active() string {
-	if l.hasSet(l.Instructions.Active) {
-		return l.Instructions.Active
+// each switches on, in a library or bundle from before each set had a
+// switch of its own, the one set its agents got (Active) and no other,
+// for every agent switched on: what each agent reads stays what it read,
+// byte for byte.
+func (in *Instructions) each() {
+	if in.Each {
+		return
+	}
+	in.Each = true
+	act := in.Active
+	if !slices.ContainsFunc(in.Sets, func(s InstrSet) bool { return s.ID == act }) {
+		act = defaultSet
+	}
+	for i := range in.Sets {
+		in.Sets[i].On, in.Sets[i].Agents, in.Sets[i].Picked = in.Sets[i].ID == act, nil, false
+	}
+	if act == defaultSet && !slices.ContainsFunc(in.Sets, func(s InstrSet) bool { return s.ID == defaultSet }) {
+		in.Sets = append([]InstrSet{{ID: defaultSet, On: true}}, in.Sets...)
+	}
+}
+
+// gives reports whether the set is on for the agent: switched on, for
+// every agent or for this one among them. A set Picked with no agents is
+// for none.
+func (s InstrSet) gives(agent string) bool {
+	return s.On && (slices.Contains(s.Agents, agent) || !s.Picked && len(s.Agents) == 0)
+}
+
+// forEvery reports whether the set is for every agent switched on, those
+// switched on later too.
+func (s InstrSet) forEvery() bool { return !s.Picked && len(s.Agents) == 0 }
+
+// readBeside reports whether a set of on, other than id, gives text to an
+// agent switched on: the agents read a set already.
+func (l *Library) readBeside(id string, on []InstrSet) bool {
+	return slices.ContainsFunc(on, func(s InstrSet) bool {
+		return s.ID != id && slices.ContainsFunc(l.Instructions.Agents, s.gives) && setText(l.textPath(s.ID)) != ""
+	})
+}
+
+// join gives the set to to the agent, and takes it out of every other set
+// on that gives it: of the sets on, it reads that one alone. A set that
+// was for every agent is kept for those that read it (was, the agents
+// switched on before), so what they read stays the same.
+func (l *Library) join(agent, to string, was []string) error {
+	if !l.hasSet(to) {
+		return fmt.Errorf("there is no set %q", to)
+	}
+	if err := checkAgent(agent); err != nil {
+		return err
+	}
+	for i := range l.Instructions.Sets {
+		o := &l.Instructions.Sets[i]
+		if o.ID == to || !o.gives(agent) {
+			continue
+		}
+		from := o.Agents
+		if o.forEvery() {
+			from = was
+		}
+		o.Agents = slices.DeleteFunc(slices.Clone(from), func(a string) bool { return a == agent })
+		o.Picked = true
+	}
+	s := l.setFor(to)
+	if !s.On {
+		s.On, s.Agents, s.Picked = true, []string{agent}, true
+	} else if !s.gives(agent) {
+		s.Agents, s.Picked = set(slices.Clone(s.Agents), agent, true), true
+	}
+	return nil
+}
+
+// onSets are the sets switched on, in the list's order.
+func (l *Library) onSets() []InstrSet {
+	return slices.DeleteFunc(l.sets(), func(s InstrSet) bool { return !s.On })
+}
+
+// onText reports whether a set on has any text to give.
+func (l *Library) onText() bool {
+	return slices.ContainsFunc(l.onSets(), func(s InstrSet) bool { return setText(l.textPath(s.ID)) != "" })
+}
+
+// sharedSet is the set a single text is read from and written to (the
+// TUI's and the CLI's Instructions, a profile, an import): the first set
+// on, or the default one with none on.
+func (l *Library) sharedSet() string {
+	if on := l.onSets(); len(on) > 0 {
+		return on[0].ID
 	}
 	return defaultSet
 }
 
-// sharedPath is where the text the agents get is kept.
-func (l *Library) sharedPath() string { return l.textPath(l.active()) }
+// firstOn is Active as a magpie from before Each reads it.
+func (l *Library) firstOn() string {
+	if id := l.sharedSet(); id != defaultSet {
+		return id
+	}
+	return ""
+}
+
+// sharedPath is where sharedSet's text is kept.
+func (l *Library) sharedPath() string { return l.textPath(l.sharedSet()) }
+
+// setFor is the set id to change, the default one's entry added to the
+// list first when it has none (it is there all the same, off).
+func (l *Library) setFor(id string) *InstrSet {
+	if s := l.instrSet(id); s != nil || id != defaultSet {
+		return s
+	}
+	l.Instructions.Sets = append([]InstrSet{{ID: defaultSet}}, l.Instructions.Sets...)
+	return &l.Instructions.Sets[0]
+}
+
+// onAlone switches set id on for every agent and the others off: the one
+// set the agents read, as before each had a switch.
+func (l *Library) onAlone(id string) {
+	for i := range l.Instructions.Sets {
+		l.Instructions.Sets[i].On = false
+	}
+	s := l.setFor(id)
+	s.On, s.Agents, s.Picked = true, nil, false
+}
 
 // textPath is where a set's text is kept: the user's own file, for a set
 // linked to one, or setPath.
@@ -111,6 +224,15 @@ func (l *Library) putText(p, text string) error {
 	return edit.WriteAtomic(p, []byte(text))
 }
 
+// ExtraText is what the agent's own additions hold in the library, its
+// twins' left out; "" for an agent magpie writes nothing for.
+func ExtraText(agent string) string {
+	if checkAgent(agent) != nil {
+		return ""
+	}
+	return readText(extraPath(agent))
+}
+
 func extraPath(agent string) string {
 	return filepath.Join(Dir(), "instructions", fileName(agent)+".md")
 }
@@ -123,10 +245,14 @@ func extraPath(agent string) string {
 // doubled at each one, to gigabytes.
 func setText(p string) string { return own(readText(p)) }
 
-// isSetFile reports whether p, links followed, is the file the agents' set
-// is kept in.
+// isSetFile reports whether p, links followed, is the file a set on is
+// kept in.
 func (l *Library) isSetFile(p string) bool {
-	return p != "" && realBelow(p) == realBelow(l.sharedPath())
+	if p == "" {
+		return false
+	}
+	r := realBelow(p)
+	return slices.ContainsFunc(l.onSets(), func(s InstrSet) bool { return realBelow(l.textPath(s.ID)) == r })
 }
 
 func readText(path string) string {
@@ -145,20 +271,73 @@ func writeText(path, text string) error {
 	return edit.WriteAtomic(path, []byte(text+"\n"))
 }
 
-// wanted is what magpie writes into the agent's file: the shared text,
-// the agent's own additions after it, and memory's published digest for
-// it last; "" for nothing.
-func (l *Library) wanted(agent string) string {
+// wanted is what magpie writes into the agent's file: the text of each
+// set on for it, in the list's order, the agent's own additions after
+// them (extraFor: a twin's, when it has none), and memory's published
+// digest for it last; "" for nothing.
+func (l *Library) wanted(agent string, all []*Target) string {
 	if !slices.Contains(l.Instructions.Agents, agent) {
 		return ""
 	}
+	texts := []string{}
+	for _, s := range l.onSets() {
+		if s.gives(agent) {
+			texts = append(texts, setText(l.textPath(s.ID)))
+		}
+	}
 	parts := []string{}
-	for _, s := range []string{setText(l.sharedPath()), readText(extraPath(agent)), l.memoryDigest(agent)} {
+	for _, s := range append(texts, l.extraFor(agent, all), l.memoryDigest(agent)) {
 		if s != "" {
 			parts = append(parts, s)
 		}
 	}
 	return markersOut(strings.Join(parts, "\n\n"))
+}
+
+// extraFor is what the agent gets besides the shared text: its own
+// additions, else those of an agent reading the very same file (a twin,
+// oneRowAFile's Same). Antigravity's app and agy read one GEMINI.md, and
+// the file holds the part of whichever is switched on: text kept for the
+// one switched on before was lost when the other took the file over.
+func (l *Library) extraFor(agent string, all []*Target) string {
+	if x := readText(extraPath(agent)); x != "" {
+		return x
+	}
+	for _, t := range l.twinsOf(agent, all) {
+		if x := readText(extraPath(t)); x != "" {
+			return x
+		}
+	}
+	return ""
+}
+
+// twinsOf are the other agents in all whose instructions are the agent's
+// very file (instrFile), in all's order.
+func (l *Library) twinsOf(agent string, all []*Target) []string {
+	i := slices.IndexFunc(all, func(t *Target) bool { return t.Agent.ID == agent && t.Instructions != "" })
+	if i < 0 {
+		return nil
+	}
+	me := all[i]
+	k := l.instrFile(me.Instructions)
+	var out []string
+	for _, o := range all {
+		if o.Agent.ID != agent && o.Instructions != "" && o.Field == me.Field && l.instrFile(o.Instructions) == k {
+			out = append(out, o.Agent.ID)
+		}
+	}
+	return out
+}
+
+// setPaths are where the texts of the sets on for the agent are kept.
+func (l *Library) setPaths(agent string) []string {
+	var out []string
+	for _, s := range l.onSets() {
+		if s.gives(agent) {
+			out = append(out, l.textPath(s.ID))
+		}
+	}
+	return out
 }
 
 // memoryDigest is memory's published digest for the agent, "" when
@@ -194,6 +373,21 @@ func PublishMemory(due bool) (*Result, error) {
 	if err != nil || !changed {
 		return nil, err
 	}
+	return syncPublishedMemory()
+}
+
+// SetMemoryDigestOmitWhy sets whether published memory digests omit
+// "(why: ...)" rationale suffixes (keeping each memory's Why stored) and
+// rewrites ticked agents' instructions when the digest changes (#7780).
+func SetMemoryDigestOmitWhy(omit bool) (*Result, error) {
+	changed, err := memory.SetDigestOmitWhy(omit)
+	if err != nil || !changed {
+		return nil, err
+	}
+	return syncPublishedMemory()
+}
+
+func syncPublishedMemory() (*Result, error) {
 	mu.Lock()
 	defer mu.Unlock()
 	l, err := load()
@@ -270,8 +464,22 @@ func own(file string) string {
 		lines := strings.Split(file, "\n")
 		lines = slices.DeleteFunc(lines, func(s string) bool { return strings.TrimSpace(s) == blockEnd })
 		file = strings.Join(lines, "\n")
-		for strings.Contains(file, "\n\n\n") {
-			file = strings.ReplaceAll(file, "\n\n\n", "\n\n")
+		if strings.Contains(file, "\n\n\n") {
+			var b strings.Builder
+			b.Grow(len(file))
+			run := 0
+			for i := range len(file) {
+				if file[i] == '\n' {
+					run++
+					if run <= 2 {
+						b.WriteByte('\n')
+					}
+				} else {
+					run = 0
+					b.WriteByte(file[i])
+				}
+			}
+			file = b.String()
 		}
 	}
 	return strings.TrimSpace(file)
@@ -328,11 +536,11 @@ func unreadable(p string) error {
 }
 
 // instructionsLost says whether the library has no instructions to give
-// anyone: no agent ticked, or no shared text. To an automatic write that
+// anyone: no agent ticked, or no text in any set on. To an automatic write that
 // is a library that lost them, as an upgrade's reset leaves one, not a
 // take-back the user asked for, which the page writes itself (#5709).
 func (l *Library) instructionsLost() bool {
-	return len(l.Instructions.Agents) == 0 || setText(l.sharedPath()) == ""
+	return len(l.Instructions.Agents) == 0 || !l.onText()
 }
 
 // syncInstructions writes the agent's part as the library has it. A part
@@ -367,7 +575,11 @@ func (l *Library) syncInstructions(t *Target, all []*Target, b *backups, res *Re
 	if slices.Contains(l.Instructions.Agents, id) {
 		// a text that can't be read is unknown, not empty: writing what
 		// is left would take the agent's part out or cut it down (#5709)
-		for _, p := range []string{l.sharedPath(), extraPath(id)} {
+		paths := append(l.setPaths(id), extraPath(id))
+		for _, tw := range l.twinsOf(id, all) {
+			paths = append(paths, extraPath(tw))
+		}
+		for _, p := range paths {
 			if err := unreadable(p); err != nil {
 				res.fail(id, "instructions", err)
 				return
@@ -380,13 +592,20 @@ func (l *Library) syncInstructions(t *Target, all []*Target, b *backups, res *Re
 			}
 		}
 	}
-	want := l.wanted(id)
+	want := l.wanted(id, all)
 	raw, err := instrRead(t)
 	if err != nil {
 		res.fail(id, "instructions", err)
 		return
 	}
 	file := string(raw)
+	if t.Identity && want != "" && own(strings.ReplaceAll(file, "\r\n", "\n")) == "" {
+		// the agent reads a file with any text in it instead of its own
+		// identity, and seeds that identity only into a missing one: magpie's
+		// part alone would take it away for good (Hermes's SOUL.md, #7551),
+		// so it waits for the agent's file, and a part there goes out
+		want = ""
+	}
 	if l.isSetFile(t.Instructions) {
 		// the agent reads the set's own file, so it has the text already:
 		// magpie writes no part into it, and takes out one written before
@@ -446,7 +665,9 @@ func (l *Library) syncInstructions(t *Target, all []*Target, b *backups, res *Re
 		return
 	}
 	if strings.TrimSpace(next) == "" && len(raw) > 0 && own(file) == "" {
-		if auto {
+		// an identity file of magpie's part alone goes whole, so the
+		// agent seeds its own identity into it again (#7551)
+		if auto && !t.Identity {
 			// an apply never takes a whole file away (#5709): what it
 			// empties it empties in place, the file staying for the
 			// agent that reads it
@@ -469,24 +690,66 @@ func (l *Library) syncInstructions(t *Target, all []*Target, b *backups, res *Re
 // holds when it is also the file of other agents in all: the first of
 // them switched on, "" when none is. Antigravity's app and agy both read
 // ~/.gemini/config/GEMINI.md; one switched off takes nothing out of the
-// file the other is switched on for.
+// file the other is switched on for. A file is the same one through a
+// link too (instrFile): ~/.claude/CLAUDE.md and ~/.codex/AGENTS.md linked
+// to one ~/.agents/AGENTS.md had Codex, switched on, write its part and
+// Claude Code, switched off, take it out in the same sync, so the file
+// Codex reads was empty (孙笑川 on Discord).
 func (l *Library) instrOwner(t *Target, all []*Target) string {
-	p := filepath.Clean(t.Instructions)
+	p := l.instrFile(t.Instructions)
 	for _, o := range all {
-		if o.Instructions != "" && o.Field == t.Field && filepath.Clean(o.Instructions) == p && slices.Contains(l.Instructions.Agents, o.Agent.ID) {
+		if o.Instructions != "" && o.Field == t.Field && slices.Contains(l.Instructions.Agents, o.Agent.ID) && l.instrFile(o.Instructions) == p {
 			return o.Agent.ID
 		}
 	}
 	return ""
 }
 
+// instrFile is a key of the file an instructions path is, the same for
+// every path that reaches it: a link to it, a hard link, or a link to a
+// file not made yet. Looked up once a change, as every
+// agent's owner is asked for in each sync; an agent's file in WSL is a
+// round trip to the distro.
+func (l *Library) instrFile(p string) string {
+	p = filepath.Clean(p)
+	if k, ok := l.instrFiles[p]; ok {
+		return k
+	}
+	if l.instrFiles == nil {
+		l.instrFiles = map[string]string{}
+	}
+	// links followed, a link to a file not there yet too, so a key found
+	// before a write made the file is the one found after it
+	r, err := edit.Target(p)
+	if err != nil {
+		r = p
+	}
+	k := realBelow(r)
+	if st, err := os.Stat(p); err == nil {
+		i := slices.IndexFunc(l.instrStats, func(s instrStat) bool { return os.SameFile(s.info, st) })
+		if i >= 0 {
+			k = l.instrStats[i].key // a hard link
+		} else {
+			l.instrStats = append(l.instrStats, instrStat{st, k})
+		}
+	}
+	l.instrFiles[p] = k
+	return k
+}
+
+// instrStat is a file instrFile found there, and its key.
+type instrStat struct {
+	info os.FileInfo
+	key  string
+}
+
 // wantedIn is what the file t's instructions are in is to hold: the part
 // of the agent switched on for it (instrOwner), else t's agent's own.
 func (l *Library) wantedIn(t *Target, all []*Target) string {
 	if o := l.instrOwner(t, all); o != "" {
-		return l.wanted(o)
+		return l.wanted(o, all)
 	}
-	return l.wanted(t.Agent.ID)
+	return l.wanted(t.Agent.ID, all)
 }
 
 // AgentInstructions is one agent's instructions file as the page shows it.
@@ -507,22 +770,32 @@ type AgentInstructions struct {
 	// Unseen: magpie never saw where it keeps its instructions
 	Asleep string `json:"asleep,omitempty"`
 	Unseen bool   `json:"unseen,omitempty"`
+	// Elsewhere are the other computers it is on, not being on this one
+	// (elsewhere.go): its row is what they told of it
+	Elsewhere []string `json:"elsewhere,omitempty"`
+	// Same are the other agents reading this very file (oneRowAFile):
+	// Antigravity's app and agy, Claude Code and cc-haha. The row is
+	// theirs too, named for all of them; Agent is the one whose part the
+	// file holds (instrOwner), else the first.
+	Same []string `json:"same,omitempty"`
 }
 
 // InstructionsView is the Instructions page.
 type InstructionsView struct {
-	Shared string              `json:"shared"` // the set on's text
+	Shared string              `json:"shared"` // the first set on's text (sharedSet)
 	Sets   []SetView           `json:"sets"`
 	Agents []AgentInstructions `json:"agents"`
 }
 
 // SetView is one set of shared instructions as the page shows it.
 type SetView struct {
-	ID     string `json:"id"`
-	Name   string `json:"name"`
-	Text   string `json:"text"`
-	Active bool   `json:"active,omitempty"`
-	File   string `json:"file,omitempty"` // the user's own file it is kept in
+	ID     string   `json:"id"`
+	Name   string   `json:"name"`
+	Text   string   `json:"text"`
+	On     bool     `json:"on,omitempty"`
+	Agents []string `json:"agents,omitempty"` // the agents it is for; none is every one
+	Picked bool     `json:"picked,omitempty"` // Agents alone, none being none (InstrSet.Picked)
+	File   string   `json:"file,omitempty"`   // the user's own file it is kept in
 }
 
 // ReadInstructions is the shared text and each agent's file.
@@ -543,12 +816,16 @@ func ReadInstructions() (*InstructionsView, error) {
 func (l *Library) instructionsView(targets []*Target, asleep []*agent.Agent) *InstructionsView {
 	v := &InstructionsView{Shared: setText(l.sharedPath()), Agents: []AgentInstructions{}}
 	for _, s := range l.sets() {
-		v.Sets = append(v.Sets, SetView{ID: s.ID, Name: s.Name, Text: setText(l.textPath(s.ID)), Active: s.ID == l.active(), File: s.File})
+		v.Sets = append(v.Sets, SetView{ID: s.ID, Name: s.Name, Text: setText(l.textPath(s.ID)), On: s.On, Agents: slices.Clone(s.Agents), Picked: s.Picked, File: s.File})
 	}
+	var keys []string
+	keyOf := map[string]string{}
 	for _, t := range targets {
 		if t.Instructions == "" {
 			continue
 		}
+		keys = append(keys, l.instrFile(t.Instructions)+"\x00"+t.Field)
+		keyOf[t.Agent.ID] = keys[len(keys)-1]
 		id := t.Agent.ID
 		ai := AgentInstructions{Agent: id, Name: t.Agent.Name, Icon: t.Agent.Icon, Path: t.Instructions,
 			On: slices.Contains(l.Instructions.Agents, id), Extra: readText(extraPath(id)), Profile: t.Profile}
@@ -569,9 +846,91 @@ func (l *Library) instructionsView(targets []*Target, asleep []*agent.Agent) *In
 	for _, a := range asleep {
 		if ai, ok := l.asleepInstructions(a); ok {
 			v.Agents = append(v.Agents, ai)
+			keys = append(keys, "asleep\x00"+ai.Asleep+"\x00"+ai.Path)
 		}
 	}
+	// an agent on another computer syncing this library (elsewhere.go);
+	// one reading the file there of an agent listed here is that one's
+	// row (twinsHere: the Mac's agy, the Antigravity listed here)
+	here := onHere(targets, asleep)
+	twins := awayHere(here)
+	for _, ai := range l.elsewhereInstructions(here) {
+		v.Agents = append(v.Agents, ai)
+		k := "elsewhere\x00" + strings.Join(ai.Elsewhere, "\n") + "\x00" + ai.Path
+		for _, id := range twins[ai.Agent] {
+			if keyOf[id] != "" {
+				k = keyOf[id]
+				break
+			}
+		}
+		keys = append(keys, k)
+	}
+	v.Agents = oneRowAFile(v.Agents, keys)
 	return v
+}
+
+// oneRowAFile folds the rows of agents that read one file, keyed alike in
+// keys, into one row named for all of them (ggbr on Discord: Antigravity
+// and Antigravity CLI were two rows of ~/.gemini/config/GEMINI.md). The
+// file holds one part, the first agent's switched on (instrOwner, whose
+// order rows have), so the row is that one's, with the others in Same;
+// none on, the first's. Switching the row off takes them all off, and on
+// switches its agent on, so the file is written once. A row whose file
+// magpie never saw (Unseen, no path) is its own.
+func oneRowAFile(rows []AgentInstructions, keys []string) []AgentInstructions {
+	type folded struct {
+		row     AgentInstructions
+		members []AgentInstructions
+	}
+	var out []*folded
+	at := map[string]*folded{}
+	for i, r := range rows {
+		k := keys[i]
+		f := at[k]
+		if f == nil || r.Path == "" {
+			f = &folded{row: r, members: []AgentInstructions{r}}
+			out = append(out, f)
+			if r.Path != "" {
+				at[k] = f
+			}
+			continue
+		}
+		f.members = append(f.members, r)
+		if r.On && !f.row.On {
+			f.row = r
+		}
+	}
+	res := make([]AgentInstructions, 0, len(out))
+	for _, f := range out {
+		r := f.row
+		if r.Extra == "" {
+			// the text a twin has is the row's (extraFor)
+			for _, m := range f.members {
+				if m.Extra != "" {
+					r.Extra = m.Extra
+					break
+				}
+			}
+		}
+		if len(f.members) > 1 {
+			ms := slices.Clone(f.members)
+			// named shortest first, as the twins' chip is (Antigravity,
+			// then Antigravity CLI), and drawn with its icon
+			slices.SortStableFunc(ms, func(a, b AgentInstructions) int { return len(a.Name) - len(b.Name) })
+			names := make([]string, len(ms))
+			for i, m := range ms {
+				names[i] = m.Name
+			}
+			r.Name, r.Icon = strings.Join(names, " · "), ms[0].Icon
+			for _, m := range f.members {
+				if m.Agent != r.Agent {
+					r.Same = append(r.Same, m.Agent)
+				}
+			}
+		}
+		res = append(res, r)
+	}
+	return res
 }
 
 // InstructionsChange is what the page saves: the shared text, which agents
@@ -583,14 +942,22 @@ type InstructionsChange struct {
 	// Rewrite writes magpie's part again into these agents' files, over
 	// edits made there.
 	Rewrite []string `json:"rewrite,omitempty"`
-	// The sets: texts by set, a set to switch the agents to, one to add
-	// (id and name), one to rename and one to remove. Shared is the text
-	// of the set on, as it is after Activate.
-	Texts    map[string]*string `json:"texts,omitempty"`
-	Activate string             `json:"activate,omitempty"`
-	Create   *InstrSet          `json:"create,omitempty"`
-	Rename   *InstrSet          `json:"rename,omitempty"`
-	Remove   string             `json:"remove,omitempty"`
+	// The sets: texts by set, a set to switch on alone, one to add (id
+	// and name), one to rename and one to remove; sets switched on or off,
+	// and the agents a set is for (none, or every agent switched on, is
+	// every one). Shared is the text of the first set on (sharedSet), as
+	// it is after the rest.
+	Texts     map[string]*string  `json:"texts,omitempty"`
+	Activate  string              `json:"activate,omitempty"`
+	Create    *InstrSet           `json:"create,omitempty"`
+	Rename    *InstrSet           `json:"rename,omitempty"`
+	Remove    string              `json:"remove,omitempty"`
+	On        map[string]bool     `json:"setsOn,omitempty"`
+	SetAgents map[string][]string `json:"setAgents,omitempty"`
+	// Join is, for an agent switched on, the set it reads of those on
+	// (join): the page asks which when more than one is on, rather than
+	// giving it every set for every agent.
+	Join map[string]string `json:"join,omitempty"`
 }
 
 // changeInstructions is change for the instructions alone: it writes them
@@ -630,16 +997,36 @@ func changeInstructions(f func(l *Library) error) (*Result, error) {
 // SaveInstructions saves the change and writes it into the agents.
 func SaveInstructions(c InstructionsChange) (*Result, error) {
 	return changeInstructions(func(l *Library) error {
+		// what each twin's own text becomes is settled before anything is
+		// written, so a refusal leaves every file as it was
+		drop, err := l.twinExtrasToDrop(c)
+		if err != nil {
+			return err
+		}
+		was := slices.Clone(l.Instructions.Agents)
+		if c.Agents != nil {
+			l.Instructions.Agents = slices.Sorted(slices.Values(c.Agents))
+		}
 		if err := l.changeSets(c); err != nil {
 			return err
 		}
-		if c.Shared != nil {
-			if err := l.putText(l.sharedPath(), *c.Shared); err != nil {
+		for _, a := range slices.Sorted(maps.Keys(c.Join)) {
+			if !slices.Contains(l.Instructions.Agents, a) {
+				return fmt.Errorf("%s is not switched on to read the instructions", a)
+			}
+			if err := l.join(a, c.Join[a], was); err != nil {
 				return err
 			}
 		}
-		if c.Agents != nil {
-			l.Instructions.Agents = slices.Sorted(slices.Values(c.Agents))
+		if c.Shared != nil {
+			// with no set on, the text goes into the default one, which
+			// is switched on to give it
+			if len(l.onSets()) == 0 && strings.TrimSpace(*c.Shared) != "" {
+				l.setFor(defaultSet).On = true
+			}
+			if err := l.putText(l.sharedPath(), *c.Shared); err != nil {
+				return err
+			}
 		}
 		for id, x := range c.Extra {
 			if x == nil {
@@ -652,6 +1039,21 @@ func SaveInstructions(c InstructionsChange) (*Result, error) {
 				return err
 			}
 		}
+		// a twin's own text that only repeated the one just set is kept
+		// aside, then taken out (twinExtrasToDrop)
+		if len(drop) > 0 {
+			if l.kept == nil {
+				l.kept = newBackups()
+			}
+			for _, tw := range drop {
+				if err := l.kept.keep(tw, extraPath(tw)); err != nil {
+					return err
+				}
+				if err := writeText(extraPath(tw), ""); err != nil {
+					return err
+				}
+			}
+		}
 		for _, id := range c.Rewrite {
 			l.applied(id).InstrHash = ""
 		}
@@ -659,11 +1061,77 @@ func SaveInstructions(c InstructionsChange) (*Result, error) {
 	})
 }
 
+// twinExtrasToDrop is, for each agent c sets a text for, which of its
+// twins (agents reading the very same file) not set in c hold a text of
+// their own that may be taken out: only one that is the new text again,
+// in a plain file. A twin with a different text is never taken out
+// unasked: with a new text that isn't empty, the change is refused, so
+// the user merges them or clears the twin's first. A twin's file that is
+// a link (symlink or hard link) is left as it is: emptying it would empty
+// the file it shares too. With the text emptied, a twin's own text that
+// the row stood in for (the agent had none of its own, or the same) goes
+// with it, as the user emptied what they saw; one the row didn't show
+// stays.
+func (l *Library) twinExtrasToDrop(c InstructionsChange) ([]string, error) {
+	var all []*Target
+	var drop []string
+	for _, id := range slices.Sorted(maps.Keys(c.Extra)) {
+		if c.Extra[id] == nil {
+			continue
+		}
+		if err := checkAgent(id); err != nil {
+			return nil, err
+		}
+		if ep := extraPath(id); edit.IsLink(ep) || edit.IsHardLink(ep) {
+			return nil, fmt.Errorf("%s is a link: magpie leaves it as it is rather than overwriting or emptying what it points to", ep)
+		}
+		if all == nil {
+			all = Targets()
+		}
+		want := strings.TrimSpace(strings.ReplaceAll(*c.Extra[id], "\r\n", "\n"))
+		mine := readText(extraPath(id))
+		for _, tw := range l.twinsOf(id, all) {
+			if _, named := c.Extra[tw]; named {
+				continue
+			}
+			p := extraPath(tw)
+			theirs := readText(p)
+			if theirs == "" {
+				continue
+			}
+			linked := edit.IsLink(p) || edit.IsHardLink(p)
+			switch {
+			case theirs == want:
+				if !linked {
+					drop = append(drop, tw)
+				}
+			case want != "":
+				return nil, fmt.Errorf("%s reads the same file as %s and has a different text of its own kept: nothing was changed. Merge the two, or take %s's out first (magpie library instructions extra %s none)", tw, id, tw, tw)
+			case linked:
+				// left as it is: emptying a link empties what it shares
+			case mine == "" || mine == theirs:
+				drop = append(drop, tw)
+			}
+		}
+	}
+	slices.Sort(drop)
+	return slices.Compact(drop), nil
+}
+
 // ImportInstructions moves the user's own instructions out of an agent's
-// file into the library: they are added to the shared text, taken out of
-// the file (which is kept aside first), and the agent gets the shared text
-// from then on — so what it reads is what it read before.
-func ImportInstructions(id string) (*Result, error) {
+// file into the library: they are added to the first set on for the agent
+// (or the first set, switched on for it), taken out of the file (which is
+// kept aside first), and the agent gets that set from then on — so what
+// it reads is what it read before.
+func ImportInstructions(id string) (*Result, error) { return ImportInstructionsInto(id, "", "") }
+
+// ImportInstructionsInto is ImportInstructions into the set to, or into a
+// new set named fresh given to the agent alone (CyberCaius on Discord),
+// "" for both being the first set on for it. An agent not switched on
+// before reads, of the sets on, that one alone (join), as it read its own
+// text alone.
+func ImportInstructionsInto(id, to, fresh string) (*Result, error) {
+	fresh = strings.TrimSpace(fresh)
 	t := targetByID(id)
 	if t == nil || t.Instructions == "" {
 		return nil, fmt.Errorf("%s has no instructions file magpie knows", id)
@@ -686,11 +1154,42 @@ func ImportInstructions(id string) (*Result, error) {
 		if mine == "" {
 			return fmt.Errorf("%s has nothing of its own to import", t.Instructions)
 		}
-		shared := setText(l.sharedPath())
+		was := slices.Clone(l.Instructions.Agents)
+		alone := !slices.Contains(was, id)
+		switch {
+		case fresh != "":
+			to = newSetID(l)
+			l.Instructions.Sets = append(l.Instructions.Sets, InstrSet{ID: to, Name: fresh, On: true, Agents: []string{id}, Picked: true})
+		case to != "":
+			if !l.hasSet(to) {
+				return fmt.Errorf("there is no set %q", to)
+			}
+		default:
+			alone = false
+			to = l.sharedSet()
+			if i := slices.IndexFunc(l.onSets(), func(s InstrSet) bool { return s.gives(id) }); i >= 0 {
+				to = l.onSets()[i].ID
+			} else if s := l.setFor(to); s.On {
+				s.Agents = set(s.Agents, id, true) // on for others alone: this one too
+			} else {
+				s.On, s.Agents = true, []string{id}
+			}
+		}
+		if alone {
+			if err := l.join(id, to, was); err != nil {
+				return err
+			}
+		} else if s := l.setFor(to); !s.On {
+			s.On, s.Agents, s.Picked = true, []string{id}, true
+		} else if !s.gives(id) {
+			s.Agents, s.Picked = set(slices.Clone(s.Agents), id, true), true
+		}
+		p := l.textPath(to)
+		shared := setText(p)
 		if !strings.Contains(shared, mine) {
 			shared = strings.TrimSpace(shared + "\n\n" + mine)
 		}
-		if err := l.putText(l.sharedPath(), shared); err != nil {
+		if err := l.putText(p, shared); err != nil {
 			return err
 		}
 		b := newBackups()
@@ -715,7 +1214,7 @@ func ImportInstructions(id string) (*Result, error) {
 // changeSets adds, renames, fills, removes and switches the sets as c says.
 func (l *Library) changeSets(c InstructionsChange) error {
 	if x := c.Create; x != nil {
-		if err := checkName("set", x.ID); err != nil {
+		if err := checkSet(x.ID); err != nil {
 			return err
 		}
 		if l.hasSet(x.ID) {
@@ -760,8 +1259,6 @@ func (l *Library) changeSets(c InstructionsChange) error {
 			return errors.New("the first set can be renamed and emptied, not removed")
 		case !l.hasSet(id):
 			return fmt.Errorf("there is no set %q", id)
-		case id == l.active():
-			return errors.New("the set the agents get can't be removed: switch them to another first")
 		}
 		// a linked file is the user's: the set lets go of it, and it stays
 		if l.instrSet(id).File == "" {
@@ -771,31 +1268,71 @@ func (l *Library) changeSets(c InstructionsChange) error {
 		}
 		l.Instructions.Sets = slices.DeleteFunc(l.Instructions.Sets, func(s InstrSet) bool { return s.ID == id })
 	}
-	// an empty set in use gives the agents nothing, so a set added, or one
-	// given text, is the one they read from then on (Fate on Discord: a new
-	// set was written into no agent while the Default set read was empty)
-	if c.Activate == "" && c.Shared == nil && setText(l.sharedPath()) == "" {
+	// empty sets on give the agents nothing, so a set added, or one given
+	// text, takes their place (Fate on Discord: a new set was written into
+	// no agent while the Default set read was empty)
+	if c.Activate == "" && c.Shared == nil && c.On == nil && !l.onText() {
+		to := ""
 		if x := c.Create; x != nil {
-			l.Instructions.Active = x.ID
+			to = x.ID
 		}
 		for _, id := range slices.Sorted(maps.Keys(c.Texts)) {
-			if x := c.Texts[id]; x != nil && strings.TrimSpace(*x) != "" && id != l.active() {
-				l.Instructions.Active = id
+			if x := c.Texts[id]; x != nil && strings.TrimSpace(*x) != "" && id != to {
+				to = id
 				break
 			}
 		}
-		if l.Instructions.Active == defaultSet {
-			l.Instructions.Active = ""
+		if to != "" {
+			l.onAlone(to)
 		}
 	}
 	if id := c.Activate; id != "" {
 		if !l.hasSet(id) {
 			return fmt.Errorf("there is no set %q", id)
 		}
-		l.Instructions.Active = id
-		if id == defaultSet {
-			l.Instructions.Active = ""
+		l.onAlone(id)
+	}
+	// judged against the sets on before: two switched on together don't
+	// decide each other by their ids' order
+	before := l.onSets()
+	for _, id := range slices.Sorted(maps.Keys(c.On)) {
+		if !l.hasSet(id) {
+			return fmt.Errorf("there is no set %q", id)
 		}
+		// switched on while the agents read another, a set for every
+		// agent is for none of them until given some (CyberCaius on
+		// Discord: each set switched on went to every agent)
+		s := l.setFor(id)
+		if c.On[id] && !s.On && s.forEvery() && l.readBeside(id, before) {
+			s.Picked = true
+		}
+		s.On = c.On[id]
+	}
+	for _, id := range slices.Sorted(maps.Keys(c.SetAgents)) {
+		if !l.hasSet(id) {
+			return fmt.Errorf("there is no set %q", id)
+		}
+		to := slices.Compact(slices.Sorted(slices.Values(c.SetAgents[id])))
+		for _, a := range to {
+			if err := checkAgent(a); err != nil {
+				return err
+			}
+		}
+		s := l.setFor(id)
+		every := !slices.ContainsFunc(l.Instructions.Agents, func(a string) bool { return !slices.Contains(to, a) })
+		alone := !slices.ContainsFunc(l.onSets(), func(o InstrSet) bool { return o.ID != id })
+		switch {
+		case len(to) == 0 && !s.Picked, len(to) > 0 && every && alone:
+			// every agent switched on, the only set on: every one, those
+			// switched on later too
+			to, s.Picked = nil, false
+		default:
+			// beside other sets, the agents given it are the ones it
+			// is for, every one of them included: one switched on later
+			// is asked which it reads
+			s.Picked = true
+		}
+		s.Agents = to
 	}
 	return nil
 }
@@ -842,39 +1379,50 @@ func (l *Library) linkable(file string) (string, error) {
 	return file, nil
 }
 
-// linkSeen is the linked file SyncLinked last looked at, as it was then.
-var linkSeen struct {
-	sync.Mutex
-	file string
+// fileSeen is a linked file as SyncLinked last saw it.
+type fileSeen struct {
 	mod  time.Time
 	size int64
 }
 
-// SyncLinked writes the instructions into the agents again when the set
-// they get is kept in a file of the user's that changed since it was last
-// looked at — edited by hand, or by another tool that keeps it — and not
+// linkSeen are the linked files SyncLinked last looked at, as they were then.
+var linkSeen struct {
+	sync.Mutex
+	files map[string]fileSeen
+}
+
+// SyncLinked writes the instructions into the agents again when a set on
+// is kept in a file of the user's that changed since it was last looked
+// at — edited by hand, or by another tool that keeps it — and not
 // otherwise: nil, nil. The first look at a file only notes it.
 func SyncLinked() (*Result, error) {
 	mu.Lock()
 	l, err := load()
-	file := ""
+	now := map[string]fileSeen{}
 	if err == nil {
-		if s := l.instrSet(l.active()); s != nil {
-			file = s.File
+		for _, s := range l.onSets() {
+			if s.File == "" {
+				continue
+			}
+			seen := fileSeen{size: -1}
+			if st, err := os.Stat(s.File); err == nil {
+				seen = fileSeen{st.ModTime(), st.Size()}
+			}
+			now[s.File] = seen
 		}
 	}
 	mu.Unlock()
 	if err != nil {
 		return nil, err
 	}
-	var mod time.Time
-	var size int64 = -1
-	if st, err := os.Stat(file); file != "" && err == nil {
-		mod, size = st.ModTime(), st.Size()
-	}
 	linkSeen.Lock()
-	changed := file != "" && linkSeen.file == file && (!linkSeen.mod.Equal(mod) || linkSeen.size != size)
-	linkSeen.file, linkSeen.mod, linkSeen.size = file, mod, size
+	changed := false
+	for file, seen := range now {
+		if was, ok := linkSeen.files[file]; ok && (!was.mod.Equal(seen.mod) || was.size != seen.size) {
+			changed = true
+		}
+	}
+	linkSeen.files = now
 	linkSeen.Unlock()
 	if !changed {
 		return nil, nil
@@ -901,6 +1449,8 @@ func KeepLinked(ctx context.Context, interval time.Duration) {
 		}
 		// what was ticked for a stopped WSL distro's agents, once it runs
 		keepWoken()
+		// Claude Desktop's remote servers, once it is on magpie's gateway
+		keepDesktopManaged()
 		// an edit made in a subagent's own file (subagent_file.go)
 		keepSubagentFiles()
 		// a git worktree made or removed beside a project follows it
@@ -908,6 +1458,9 @@ func KeepLinked(ctx context.Context, interval time.Duration) {
 		// Claude Code's auto-compaction beside a bili plugin magpie
 		// installed before it kept it on
 		keepBiliCompact()
+		// rtk's folder in Codex's sandbox, for a Codex RTK was switched
+		// on for before magpie gave it one (rtk_codex_roots.go)
+		keepCodexRTKRoot()
 		// bili start, while an agent goes through its /bili/ prefix
 		keepBiliServe(ctx)
 		// the skills and prompts of a Remote magpie's Library, when
@@ -929,4 +1482,15 @@ func KeepLinked(ctx context.Context, interval time.Duration) {
 		case <-t.C:
 		}
 	}
+}
+
+// newSetID is an id no set has, made as the page makes one: "s" and the
+// time in base 36.
+func newSetID(l *Library) string {
+	base := "s" + strconv.FormatInt(time.Now().UnixMilli(), 36)
+	id := base
+	for n := 2; l.hasSet(id); n++ {
+		id = base + "-" + strconv.Itoa(n)
+	}
+	return id
 }

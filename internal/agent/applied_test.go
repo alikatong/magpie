@@ -157,7 +157,12 @@ func TestClaudeBridgePromptsArentBypass(t *testing.T) {
 	at := time.Now().Add(-5 * time.Minute).UnixMilli()
 	var lines string
 	for _, project := range []string{
-		"/private/var/folders/xz/6c5sgg_n3sgdlpc209dpp2n80000gn/T/magpie-claude-work-501", // the reporter's Mac
+		"/private/var/folders/xz/6c5sgg_n3sgdlpc209dpp2n80000gn/T/claude-work-501",
+		"/tmp/claude-work-1000/",
+		`C:\\Users\\me\\AppData\\Local\\Temp\\claude-work`,
+		"C:/Users/me/AppData/Local/Temp/claude-work",
+		"/mnt/c/Users/me/AppData/Local/Temp/claude-work",
+		"/private/var/folders/xz/6c5sgg_n3sgdlpc209dpp2n80000gn/T/magpie-claude-work-501", // legacy, reporter's Mac
 		"/tmp/magpie-claude-work-1000/",
 		`C:\\Users\\me\\AppData\\Local\\Temp\\magpie-claude-work`,
 		"C:/Users/me/AppData/Local/Temp/magpie-claude-work",
@@ -198,6 +203,10 @@ func TestDriftUnwiredEveryAgent(t *testing.T) {
 	managed := claudeManaged
 	claudeManaged = func() string { return filepath.Join(home, "managed-settings.json") }
 	t.Cleanup(func() { claudeManaged = managed })
+	// Air starts OpenCode: one installed, not this computer's (#8984)
+	oc := filepath.Join(home, ".opencode", "bin", "opencode")
+	writeFile(t, oc, "#!/bin/sh\n")
+	airOpenCodeAt(t, home, oc)
 	almaApp := startAlma(t)       // Alma keeps its providers in the app
 	shelleyApp := startShelley(t) // so does Shelley its models
 	// OpenHanako gives the model to an agent of its own
@@ -210,6 +219,8 @@ func TestDriftUnwiredEveryAgent(t *testing.T) {
 	os.WriteFile(filepath.Join(home, ".astrbot", "data", "cmd_config.json"), []byte(astrbotConfig), 0o644)
 	// QwenPaw, once it has written its agents' settings
 	qwenpawFixture(t, home)
+	// Open DeepTutor, once it has made its model catalog
+	deeptutorFixture(t, home)
 	for _, a := range All() {
 		// agy's gateway is in the command that starts it, in no file (its
 		// Check is TestAgy's)
@@ -222,10 +233,19 @@ func TestDriftUnwiredEveryAgent(t *testing.T) {
 			continue
 		}
 		t.Run(a.ID, func(t *testing.T) {
+			// T3 Code reads Claude Code's ~/.claude/settings.json (a foreign
+			// ANTHROPIC_BASE_URL there wins over its instance env), a file it
+			// doesn't own and can't rewire. A sibling subtest's sabotage of
+			// the gateway's URL lingers in it across this shared home, so
+			// start each agent without another's Claude Code routing.
+			os.Remove(filepath.Join(here(home).claudeDir(), "settings.json"))
 			// the field that takes one of magpie's models
 			var f Field
 			want := ""
 			for _, g := range a.Fields {
+				if g.Options == nil { // a text setting (Codex's account name)
+					continue
+				}
 				for _, o := range g.Options(a.Values()) {
 					if o.Ref == "fake/m1" && want == "" {
 						f, want = g, o.Value
@@ -234,6 +254,9 @@ func TestDriftUnwiredEveryAgent(t *testing.T) {
 			}
 			// or the one that puts it on magpie as a whole (Claude Desktop)
 			for _, g := range a.Fields {
+				if g.Options == nil { // a text setting (Codex's account name)
+					continue
+				}
 				for _, o := range g.Options(a.Values()) {
 					if o.Value == magpieID && want == "" {
 						f, want = g, o.Value
@@ -282,7 +305,8 @@ func TestDriftUnwiredEveryAgent(t *testing.T) {
 }
 
 // Claude Code's managed settings win over the user's: a base URL there is
-// drift magpie can only point out.
+// drift magpie can only point out, of the kind setting it again can't
+// change (jimlee0824v2 on X).
 func TestClaudeDriftManaged(t *testing.T) {
 	home, _ := codexHome(t, "", "")
 	managed := claudeManaged
@@ -293,8 +317,15 @@ func TestClaudeDriftManaged(t *testing.T) {
 		t.Fatal(err)
 	}
 	os.WriteFile(claudeManaged(), []byte(`{"env":{"ANTHROPIC_BASE_URL":"https://corp.example"}}`), 0o644)
-	if d := cl.Drift(); d == nil || d.Kind != "unwired" || !strings.Contains(d.Detail, "managed") {
+	if d := cl.Drift(); d == nil || d.Kind != "outside" || !strings.Contains(d.Detail, "managed") {
 		t.Fatalf("managed: %+v", d)
+	}
+	// setting magpie again can't change it, and doesn't say it did
+	if err := cl.Reapply(); err != nil {
+		t.Fatal(err)
+	}
+	if d := cl.Drift(); d == nil || d.Kind != "outside" {
+		t.Fatalf("managed, after Reconnect: %+v", d)
 	}
 }
 

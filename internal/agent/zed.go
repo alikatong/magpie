@@ -13,13 +13,20 @@ import (
 	"github.com/yetone/magpie/internal/appdir"
 	"github.com/yetone/magpie/internal/catalog"
 	"github.com/yetone/magpie/internal/edit"
+	"github.com/yetone/magpie/internal/settings"
 )
 
 const zedProvider = "language_models.openai_compatible.magpie"
 const zedModel = "agent.default_model"
 
-// Zed stores API keys in the OS credential store, keyed by the API URL.
-var zedCredential = saveZedCredential
+// Zed stores API keys in the OS credential store, keyed by the API URL:
+// none is written while MAGPIE_NO_KEYCHAIN is set (settings.KeychainOff).
+var zedCredential = func(url string) error {
+	if settings.KeychainOff() {
+		return fmt.Errorf("MAGPIE_NO_KEYCHAIN is set: magpie leaves the system keychain alone, and Zed keeps its key there")
+	}
+	return saveZedCredential(url)
+}
 
 // Zed uses ~/.config on macOS, XDG on Linux and Roaming AppData on Windows.
 func zed(home, cfg string) *Agent {
@@ -262,6 +269,11 @@ func zedReach(path string) string {
 		if surelyMagpie(u, gatewayV1()) {
 			return u
 		}
+	}
+	// behind billion-context's prefix to the gateway where it was before
+	// its port moved: through the prefix to where it is now (#7846)
+	if p := biliToMagpie(u); p != "" {
+		return p + gatewayV1()
 	}
 	return gatewayV1()
 }

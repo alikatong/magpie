@@ -19,7 +19,7 @@
 // Each line: the words a reader may type (_ joins a phrase's words) | the
 // names they lead to.
 const CONCEPTS = [
-  "accessibility a11y 可访问性 无障碍 辅助功能 可訪問性 無障礙 輔助使用 協助工具 アクセシビリティ 見やすさ barrierefrei bedienungshilfe | text size|reduce motion|colorblind|appearance|interface font|code font",
+  "accessibility a11y 可访问性 无障碍 辅助功能 可訪問性 無障礙 輔助使用 協助工具 アクセシビリティ 見やすさ barrierefrei bedienungshilfe contrast low_vision 对比度 对比 看不清 视力 對比 視力 コントラスト 見えにくい kontrast sehschwäche | text size|increase contrast|reduce motion|colorblind|appearance|interface font|code font",
   "theme dark_mode light_mode darkmode 深色 暗色 夜间 浅色 主题 外观 皮肤 主題 外觀 深色模式 ダーク ライト テーマ 外観 dunkel hell erscheinungsbild | appearance|accent color|background image",
   "zoom font_size bigger smaller 字体 字號 字号 放大 缩小 缩放 字體 縮放 フォント 拡大 縮小 schrift vergrößern | text size|interface font|code font",
   "animation 动画 动效 動畫 アニメーション animation | reduce motion|loading bird",
@@ -48,7 +48,8 @@ const CONCEPTS = [
   "warmup warm-up 预热 重置 預熱 ウォームアップ | warm up|resets|reset reminder",
   "memory ram usage performance battery 内存 性能 省电 耗电 卡顿 記憶體 效能 メモリ 省電力 speicher akku | lightweight mode",
   "sidebar navigation 侧边栏 侧栏 导航 側邊欄 導覽 サイドバー seitenleiste | sidebar pages",
-  "history chat_log 历史 记录 聊天记录 歷史 紀錄 履歴 verlauf | session history|sessions",
+  "history chat_log 历史 记录 聊天记录 歷史 紀錄 履歴 verlauf | session history|sessions|recorded gateway conversations",
+  "retention retain disk_space storage forever 保留 永久 天数 磁盘 空间 占用 保留時長 磁碟 空間 保存期間 容量 無期限 aufbewahr speicherplatz | recorded gateway conversations",
   "terminal iterm ghostty 终端 終端 ターミナル | session terminal",
 ].map((l) => {
   const [say, to] = l.split(" | ");
@@ -81,9 +82,14 @@ function near1(a, b) {
 // a word's pieces: a run of Chinese or Japanese longer than two by its
 // two-character words, anything else whole
 const pieces = (w) => !CJK.test(w) || w.length <= 2 ? [w] : [...w].slice(0, -1).map((c, i) => c + w[i + 1]);
+// a Latin piece of three letters or fewer counts as a word of its own, as
+// a concept's short words do: "up" and "on" of "warm up on reset" were
+// found in "supported regions", and with warm-ups off, half the pieces
+// "near" made Claude's region hold a hit (#7605)
 const piecesIn = (ps, text) => {
   let toks = null;
-  return ps.filter((p) => text.includes(p) || (p.length > 3 && !CJK.test(p) && (toks ||= text.split(/[^\p{L}\p{N}]+/u)).some((x) => near1(p, x)))).length;
+  const tok = () => (toks ||= text.split(/[^\p{L}\p{N}]+/u));
+  return ps.filter((p) => CJK.test(p) ? text.includes(p) : p.length > 3 ? text.includes(p) || tok().some((x) => near1(p, x)) : tok().includes(p)).length;
 };
 // findQuery: what a place must say for the words. By default the words
 // themselves (every one in a place's text) or, by its name, a setting a
@@ -189,9 +195,10 @@ window.setFind = function () {
 
 // a place's words: its English and the reader's language, lower case
 const say = (...s) => s.filter(Boolean).map((x) => x + " " + t(x)).join(" ").toLowerCase();
-// the pages the sidebar has: one switched off is not offered
+// the pages the sidebar has, and those under one's tab (tabOf): one
+// switched off is not offered
 const pageOn = (v) => {
-  const b = $(`#nav button[data-view="${v}"]`);
+  const b = $(`#nav button[data-view="${tabOf(v)}"]`);
   return !!b && !b.hidden && !featureHides(b);
 };
 // a place found lit, once more on a second Open
@@ -206,10 +213,11 @@ async function goTo(v) {
   return show(v);
 }
 // at a place on a page now shown: in sight when the click asked, and lit
-function landAt(n, go, v) {
+// unless it is a whole sheet (light false)
+function landAt(n, go, v, light = true) {
   if (!n) return;
   if (go) { n.scrollIntoView({ block: "center" }); arrived($("#view-" + v)); }
-  lightUp(n);
+  if (light) lightUp(n);
 }
 // a page's control drawn a moment after it is shown (a plugin page's tabs)
 async function drawn(sel) {
@@ -235,14 +243,47 @@ const PROV_FIELDS = [["Models", "model"], ["Accounts", "keys", (p) => p.account 
 // field, not for a group's name alone
 function places() {
   const out = [];
-  for (const v of ["agents", "sessions", "library", "artifacts", "providers", "routing", "groups", "gateway", "usage", "masking", "plugins"]) {
+  for (const v of ["agents", "sessions", "library", "artifacts", "providers", "routing", "groups", "gallery", "gateway", "usage", "masking", "plugins"]) {
     if (!pageOn(v)) continue;
     out.push({ page: v, key: v, name: t(pageName(v)), own: say(pageName(v)) + " " + v, open: () => goTo(v) });
   }
   if (pageOn("agents")) {
-    for (const a of state.agents || []) out.push({ page: "agents", key: "a:" + a.id, name: a.name, own: (a.name + " " + a.id).toLowerCase(), open: async (go) => {
-      if (await goTo("agents")) landAt($(`#agents .row.agent[data-id="${CSS.escape(a.id)}"]`), go, "agents");
-    } });
+    for (const a of state.agents || []) {
+      const row = `#agents .row.agent[data-id="${CSS.escape(a.id)}"]`, of = (a.name + " " + a.id).toLowerCase();
+      out.push({ page: "agents", key: "a:" + a.id, name: a.name, own: of, open: async (go) => {
+        if (await goTo("agents")) landAt($(row), go, "agents");
+      } });
+      // what magpie's own words set on an agent (Codex's sign-in), by its
+      // name and its choices': "始终 magpie" found nothing (yrmkejun on
+      // X). Open lights the row's control and opens its choices. A
+      // connected agent's are in its row opened (connectPanel), which Open
+      // opens; one that can connect and isn't shows none.
+      const conn = connectable(a);
+      if (a.cliMissing || (conn && !a.wired)) continue;
+      for (const f of a.fields || []) {
+        if (!ownWords(f) || !f.options?.length) continue;
+        out.push({ page: "agents", key: "a:" + a.id + ":" + f.key, name: t(f.label), sub: a.name, own: say(f.label, ...f.options.map((o) => o.label)), of, open: async (go) => {
+          if (!await goTo("agents")) return;
+          if (conn && agentExpanded !== a.id) {
+            (await drawn(`${row} > .ag-link`))?.click();
+            if (!await drawn(`${row} > .ag-exp`)) return;
+          }
+          // the list is drawn again as the page comes in: the square that
+          // is still there a moment later
+          const sel = `${row} .field[data-key="${CSS.escape(f.key)}"]`;
+          let b = await drawn(sel);
+          for (let i = 0; i < 10 && b; i++) {
+            await new Promise((r) => setTimeout(r, 100));
+            const m = $(sel);
+            if (m === b) break;
+            b = m;
+          }
+          if (!b || view !== "agents") return;
+          landAt(b, go, "agents");
+          if (!b.classList.contains("open")) b.click();
+        } });
+      }
+    }
     out.push({ page: "agents", key: "profiles", name: t("Profiles"), own: say("Profiles"), open: async (go) => { if (await goTo("agents")) landAt($("#view-agents .profiles"), go, "agents"); } });
   }
   const tabs = (v, list, sel) => {
@@ -255,7 +296,11 @@ function places() {
       landAt($(sel(id)), go, v);
     } });
   };
-  tabs("library", LIB_TABS, (id) => `#view-library .lib-tabs .opt[data-seg="${id}"]`);
+  // only the Library's tabs it shows: one for no agent here, or hidden
+  // in its Sections, has nothing to open (ManTouMT, #9384)
+  const libShown = magpie.call("library", "tabs");
+  const libIds = Array.isArray(libShown) ? new Set(libShown.map(([id]) => id)) : null;
+  tabs("library", libIds ? LIB_TABS.filter(([id]) => libIds.has(id)) : LIB_TABS, (id) => `#view-library .lib-tabs .opt[data-seg="${id}"]`);
   tabs("usage", USE_TABS, (id) => `#usageTab .opt[data-seg="${id}"]`);
   if (pageOn("providers")) {
     for (const p of providers?.providers || []) {
@@ -278,7 +323,9 @@ function places() {
           if (m === n) break;
           n = m;
         }
-        if (view === "providers") landAt(n, go, "providers");
+        // a field is lit; the editor opened for the provider's name is
+        // left as Providers opens it, never tinted green (enocxzlw on X)
+        if (view === "providers") landAt(n, go, "providers", !n?.matches(".editor"));
       };
       const of = (name + " " + p.id).toLowerCase();
       out.push({ page: "providers", key: "p:" + p.id, name, own: of, open: open(null) });

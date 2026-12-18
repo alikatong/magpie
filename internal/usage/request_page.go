@@ -80,6 +80,9 @@ type RequestPage struct {
 	// Big is the request that wrote the most to the cache, of the rows the
 	// filter keeps
 	Big BigWrite
+	// Tools are the MCP tool calls the filter keeps, by tool, when it
+	// keeps those alone (mcpTools)
+	Tools []ToolCalls
 }
 
 type packedRow struct {
@@ -224,9 +227,10 @@ const (
 	rowCompaction      = 2048
 )
 
-// rowOwnCost marks a reported call that said what it cost (#1874): Cost is
-// that, which the block pricer keeps, and reading the row back gives
-// Record.OwnCost again.
+// rowOwnCost marks a call that has its own cost: a reported call that said
+// what it cost (#1874), or a media call the gateway costed by what it made
+// (tmr11235 on X). Cost is that, which the block pricer keeps, and reading
+// the row back gives Record.OwnCost again.
 const rowOwnCost = 256
 
 // rowCredits marks a call whose reply said what it cost in its plan's
@@ -300,13 +304,13 @@ type rowChunk struct {
 // rowMsg is the Text of a row's Claude message id, after rowText's, and
 // rowError its error's
 const (
-	rowMsg   = 37
+	rowMsg   = 38
 	rowError = 9
 	// rowClient is the Text of the client's own name, when the user counts
 	// it as another agent (Row.Client, #1958)
 	rowClient = 33
 	// rowTexts is how many strings a row has: rowText's and the message id
-	rowTexts = 38
+	rowTexts = 39
 )
 
 // rowVaried are the strings that differ call by call: the error, the
@@ -372,31 +376,74 @@ func (c *rowChunk) shape(t [rowTexts]uint32) uint32 {
 // reason ("Upstream stop reason", #1927) and the service tiers (#1784)
 // among them: a string left out comes back empty from the cache, in the
 // page and in /v1/magpie/usage/requests (TestRowTextHoldsEveryString)
-func rowText(r *Row) [37]*string {
-	return [37]*string{&r.Agent, &r.Provider, &r.Host, &r.SessionProvider, &r.SessionAccount, &r.Model, &r.Requested, &r.Served, &r.Effort, &r.Error, &r.ErrType, &r.RequestID, &r.Endpoint, &r.Session, &r.NativeSession, &r.Kind, &r.Source, &r.Via, &r.ProviderKeyID, &r.ProviderKeyName, &r.CallerKeyID, &r.CallerKeyName, &r.Archive, &r.Operation, &r.ProviderAccount, &r.ResponseID, &r.Upstream, &r.Subagent, &r.ParentAgent, &r.Stop, &r.TierAsked, &r.TierSent, &r.TierServed, &r.Client, &r.CallerIssuerID, &r.ClientIP, &r.Wire}
+func rowText(r *Row) [38]*string {
+	return [38]*string{&r.Agent, &r.Provider, &r.Host, &r.SessionProvider, &r.SessionAccount, &r.Model, &r.Requested, &r.Served, &r.Effort, &r.Error, &r.ErrType, &r.RequestID, &r.Endpoint, &r.Session, &r.NativeSession, &r.Kind, &r.Source, &r.Via, &r.ProviderKeyID, &r.ProviderKeyName, &r.CallerKeyID, &r.CallerKeyName, &r.Archive, &r.Operation, &r.ProviderAccount, &r.ResponseID, &r.Upstream, &r.Subagent, &r.ParentAgent, &r.Stop, &r.TierAsked, &r.TierSent, &r.TierServed, &r.Client, &r.CallerIssuerID, &r.ClientIP, &r.Wire, &r.ClientFwd}
 }
+func (c *rowChunk) intern(s string) uint32 {
+	if s == "" {
+		return 0
+	}
+	return c.internSlow(s)
+}
+
+func (c *rowChunk) internSlow(s string) uint32 {
+	if id, ok := c.dict[s]; ok {
+		return id
+	}
+	id := uint32(len(c.Strings))
+	c.dict[s] = id
+	c.Strings = append(c.Strings, s)
+	c.Bytes += int64(len(s) + 48)
+	return id
+}
+
 func (c *rowChunk) add(r Row, msg string, order int64, failed bool) {
 	if c.dict == nil {
 		c.dict = map[string]uint32{"": 0}
 		c.Strings = []string{""}
 	}
-	intern := func(s string) uint32 {
-		if id, ok := c.dict[s]; ok {
-			return id
-		}
-		id := uint32(len(c.Strings))
-		c.dict[s] = id
-		c.Strings = append(c.Strings, s)
-		c.Bytes += int64(len(s) + 48)
-		return id
-	}
 	p := packedRow{Tokens: [6]int32{tokensOf(int64(r.Input)), tokensOf(int64(r.Output)), tokensOf(int64(r.CacheRead)), tokensOf(int64(r.CacheWrite)), tokensOf(int64(r.Reasoning)), tokensOf(int64(r.CacheWrite1h))}, Millis: msOf(r.Millis), TTFT: msOf(r.TTFT), FirstText: msOf(r.FirstText), FirstReasoning: msOf(r.FirstReasoning), Sent: msOf(r.Sent), Flow: msOf(r.Flow), Own: msOf(r.Own), Masking: int32(min(r.Masking, math.MaxInt32)), Retried: msOf(r.Retried), Queued: msOf(r.Queued), Order: order, RouteID: r.RouteID, Cost: r.Cost, Status: smallOf(r.Status), Tries: tinyOf(r.Tries), ImageFiles: smallOf(r.ImageFiles), UpBytes: bytesOf(r.UpBytes), DownBytes: bytesOf(r.DownBytes), FilesSaved: bytesOf(r.ImageFilesSaved)}
 	p.setTime(r.Time)
 	var t [rowTexts]uint32
-	for i, s := range rowText(&r) {
-		t[i] = intern(*s)
-	}
-	t[rowMsg] = intern(msg)
+	t[0] = c.intern(r.Agent)
+	t[1] = c.intern(r.Provider)
+	t[2] = c.intern(r.Host)
+	t[3] = c.intern(r.SessionProvider)
+	t[4] = c.intern(r.SessionAccount)
+	t[5] = c.intern(r.Model)
+	t[6] = c.intern(r.Requested)
+	t[7] = c.intern(r.Served)
+	t[8] = c.intern(r.Effort)
+	t[9] = c.intern(r.Error)
+	t[10] = c.intern(r.ErrType)
+	t[11] = c.intern(r.RequestID)
+	t[12] = c.intern(r.Endpoint)
+	t[13] = c.intern(r.Session)
+	t[14] = c.intern(r.NativeSession)
+	t[15] = c.intern(r.Kind)
+	t[16] = c.intern(r.Source)
+	t[17] = c.intern(r.Via)
+	t[18] = c.intern(r.ProviderKeyID)
+	t[19] = c.intern(r.ProviderKeyName)
+	t[20] = c.intern(r.CallerKeyID)
+	t[21] = c.intern(r.CallerKeyName)
+	t[22] = c.intern(r.Archive)
+	t[23] = c.intern(r.Operation)
+	t[24] = c.intern(r.ProviderAccount)
+	t[25] = c.intern(r.ResponseID)
+	t[26] = c.intern(r.Upstream)
+	t[27] = c.intern(r.Subagent)
+	t[28] = c.intern(r.ParentAgent)
+	t[29] = c.intern(r.Stop)
+	t[30] = c.intern(r.TierAsked)
+	t[31] = c.intern(r.TierSent)
+	t[32] = c.intern(r.TierServed)
+	t[33] = c.intern(r.Client)
+	t[34] = c.intern(r.CallerIssuerID)
+	t[35] = c.intern(r.ClientIP)
+	t[36] = c.intern(r.Wire)
+	t[37] = c.intern(r.ClientFwd)
+	t[rowMsg] = c.intern(msg)
 	c.setTexts(&p, t)
 	if r.Priced {
 		p.Flags |= 1
@@ -501,23 +548,137 @@ func (c *rowChunk) row(i int) Row {
 		}
 	}
 	t := c.texts(p)
-	for i, s := range rowText(&r) {
-		*s = c.Strings[t[i]]
+	ss := c.Strings
+	if id := t[0]; id != 0 {
+		r.Agent = ss[id]
+	}
+	if id := t[1]; id != 0 {
+		r.Provider = ss[id]
+	}
+	if id := t[2]; id != 0 {
+		r.Host = ss[id]
+	}
+	if id := t[3]; id != 0 {
+		r.SessionProvider = ss[id]
+	}
+	if id := t[4]; id != 0 {
+		r.SessionAccount = ss[id]
+	}
+	if id := t[5]; id != 0 {
+		r.Model = ss[id]
+	}
+	if id := t[6]; id != 0 {
+		r.Requested = ss[id]
+	}
+	if id := t[7]; id != 0 {
+		r.Served = ss[id]
+	}
+	if id := t[8]; id != 0 {
+		r.Effort = ss[id]
+	}
+	if id := t[9]; id != 0 {
+		r.Error = ss[id]
+	}
+	if id := t[10]; id != 0 {
+		r.ErrType = ss[id]
+	}
+	if id := t[11]; id != 0 {
+		r.RequestID = ss[id]
+	}
+	if id := t[12]; id != 0 {
+		r.Endpoint = ss[id]
+	}
+	if id := t[13]; id != 0 {
+		r.Session = ss[id]
+	}
+	if id := t[14]; id != 0 {
+		r.NativeSession = ss[id]
+	}
+	if id := t[15]; id != 0 {
+		r.Kind = ss[id]
+	}
+	if id := t[16]; id != 0 {
+		r.Source = ss[id]
+	}
+	if id := t[17]; id != 0 {
+		r.Via = ss[id]
+	}
+	if id := t[18]; id != 0 {
+		r.ProviderKeyID = ss[id]
+	}
+	if id := t[19]; id != 0 {
+		r.ProviderKeyName = ss[id]
+	}
+	if id := t[20]; id != 0 {
+		r.CallerKeyID = ss[id]
+	}
+	if id := t[21]; id != 0 {
+		r.CallerKeyName = ss[id]
+	}
+	if id := t[22]; id != 0 {
+		r.Archive = ss[id]
+	}
+	if id := t[23]; id != 0 {
+		r.Operation = ss[id]
+	}
+	if id := t[24]; id != 0 {
+		r.ProviderAccount = ss[id]
+	}
+	if id := t[25]; id != 0 {
+		r.ResponseID = ss[id]
+	}
+	if id := t[26]; id != 0 {
+		r.Upstream = ss[id]
+	}
+	if id := t[27]; id != 0 {
+		r.Subagent = ss[id]
+	}
+	if id := t[28]; id != 0 {
+		r.ParentAgent = ss[id]
+	}
+	if id := t[29]; id != 0 {
+		r.Stop = ss[id]
+	}
+	if id := t[30]; id != 0 {
+		r.TierAsked = ss[id]
+	}
+	if id := t[31]; id != 0 {
+		r.TierSent = ss[id]
+	}
+	if id := t[32]; id != 0 {
+		r.TierServed = ss[id]
+	}
+	if id := t[33]; id != 0 {
+		r.Client = ss[id]
+	}
+	if id := t[34]; id != 0 {
+		r.CallerIssuerID = ss[id]
+	}
+	if id := t[35]; id != 0 {
+		r.ClientIP = ss[id]
+	}
+	if id := t[36]; id != 0 {
+		r.Wire = ss[id]
+	}
+	if id := t[37]; id != 0 {
+		r.ClientFwd = ss[id]
 	}
 	if r.Swapped && p.Flags&swapKnown == 0 && (SameSpelled(r.Model, r.Served) || ServingName(r.Model, r.Served) || RelayRenamed(r.Model, r.Served) || VendorAlias(r.Model, r.Served)) {
 		r.Swapped = false // kept before a name spelled otherwise, a vendor's serving name, a relay's rename or the vendor's own alias was the same
-	} else if r.Swapped && (RegionTail(r.Model, r.Served) || ListedAs(r.Provider, r.Model, r.Served)) {
-		r.Swapped = false // a region's deployment of the model (kept before plugins#628), or the name the provider's list gives the model asked for
+	} else if r.Swapped && (RegionTail(r.Model, r.Served) || UncensoredTail(r.Model, r.Served) || ListedAs(r.Provider, r.Model, r.Served)) {
+		r.Swapped = false // a region's deployment of the model (kept before plugins#628), its -uncensored build under the base name, or the name the provider's list gives the model asked for
 	}
 	if r.cacheNotCounted() {
 		r.CacheUnknown = true // kept before its plugin said its vendor counts no cache
 	}
 	if r.Source == SourceReported {
 		r.Record.Source = SourceReported
-		if p.Flags&rowOwnCost != 0 {
-			own := p.Cost
-			r.OwnCost = &own
-		}
+	}
+	if p.Flags&rowOwnCost != 0 {
+		// a reported call's own cost, or a media call's the gateway
+		// costed by what it made (tmr11235 on X)
+		own := p.Cost
+		r.OwnCost = &own
 	}
 	r.Computer = c.Computer
 	if c.codexIdentities != nil {
@@ -761,6 +922,10 @@ type pageKey struct {
 	// state's key turns with this computer's day, and a reader in another
 	// zone has a today of their own
 	Date string
+	// Zone is the zone the page is cut in, Filter.Zone or, for none,
+	// Zone(""), which Settings' time zone and day start move: a page
+	// asked for with no zone before a change is not served after it
+	Zone *time.Location
 }
 type requestIndex struct {
 	sync.Mutex
@@ -803,6 +968,13 @@ type requestIndex struct {
 	unsavedRows int
 	saving      bool
 	savedRows   bool
+	// diskKnown is an immutable snapshot of (size, modified, latest) read once
+	// from requests-v1.bin for (root, meta); evicted holds the same for local
+	// chunks dropped by trim(bound > 0) before the next save. Both clear on
+	// adopt and trim(0) so idle memory stays zero.
+	diskKnown       map[string]sourceKnown
+	diskKnownLoaded bool
+	evicted         map[string]sourceKnown
 }
 
 // heatPage is a heatmap's page, of the gateway log's snapshot version,
@@ -940,7 +1112,9 @@ func readRequestState(now time.Time) requestState {
 	meta += "|" + provider.UsageNamesKey()
 	h.Reset()
 	snapshot := readLogSnapshot()
-	fmt.Fprint(h, meta, snapshot.version, now.In(time.Local).Format("2006-01-02 MST"))
+	// a page asked for with no zone is in Zone(""), which Settings' time
+	// zone and day start move: kept apart by it, not served from before
+	fmt.Fprint(h, meta, snapshot.version, now.In(time.Local).Format("2006-01-02 MST"), "|", Zone("").String())
 	hashCodexIdentities(h, codexIdentities)
 	for _, s := range sources {
 		fmt.Fprintf(h, "%s:%d:%d;", s.Path, s.Size, s.Modified.UnixNano())
@@ -1022,7 +1196,7 @@ func queryPageOf(p Period, f Filter, offset, limit int, readSource func(sessions
 	idx.Lock()
 	idx.keepWhileAsked()
 	idx.adopt(st)
-	q := pageKey{p, f, offset, limit, now.Format(time.DateOnly)}
+	q := pageKey{p, f, offset, limit, now.Format(time.DateOnly), now.Location()}
 	if page, ok := idx.pages[q]; ok {
 		idx.Unlock()
 		return page
@@ -1218,7 +1392,7 @@ type requestBlocks struct {
 // reads them (priceStubs).
 func readRequestBlocks(idx *requestIndex, st requestState, p Period, now, settled time.Time, readSource func(sessions.CallSource) []sessions.Call, share bool) requestBlocks {
 	sources, cfg, snapshot, days := st.sources, st.cfg, st.snapshot, st.days
-	price := Pricer()
+	price := pricerWithWindows()
 	// Swapped's names are a few hundred pairs over thousands of files' calls,
 	// and its regexps were a third of reading them again (#3493). Each
 	// reader of the session files has a pricer of its own, with its memos.
@@ -1235,7 +1409,7 @@ func readRequestBlocks(idx *requestIndex, st requestState, p Period, now, settle
 	// cache budget every query priced the whole history again.
 	var gateways []*rowChunk
 	renames := provider.UsageRenames()
-	priced := newBlockPricer(renames, cfg.Wires(), price)
+	priced := newBlockPricerWithWindows(renames, cfg.Wires(), price)
 	meta := sha256.Sum256([]byte(st.root + "|" + st.meta))
 	priced.share(meta)
 	for _, packed := range snapshot.blocks {
@@ -1258,11 +1432,20 @@ func readRequestBlocks(idx *requestIndex, st requestState, p Period, now, settle
 	// ~96 MB of a minute and a third of polls, and the list beside it (#2278)
 	on := make(map[string]bool, len(sources))
 	chunks := make([]*rowChunk, 0, len(sources))
+	if !since.IsZero() && !idx.diskKnownLoaded {
+		for _, s := range sources {
+			if idx.chunks[s.Path] == nil {
+				idx.diskKnown = readDiskKnown(idx.root, idx.meta)
+				idx.diskKnownLoaded = true
+				break
+			}
+		}
+	}
 	// made once a session file is to be read again, shared by the readers:
 	// it is only read after
 	resolver := sync.OnceValue(func() *sessionResolver { return newSessionResolver([]sessions.Call{{}}) })
 	stale := func(s sessions.CallSource) bool {
-		if !since.IsZero() && s.Modified.Before(since) {
+		if !sourceMayHave(idx, s, since) {
 			return false
 		}
 		c := idx.chunks[s.Path]
@@ -1297,7 +1480,7 @@ func readRequestBlocks(idx *requestIndex, st requestState, p Period, now, settle
 	read := prefetchEach(sources, stale, makeChunk)
 	for i, s := range sources {
 		on[s.Path] = true
-		if !since.IsZero() && s.Modified.Before(since) {
+		if !sourceMayHave(idx, s, since) {
 			continue
 		}
 		// kept packed: the page reads a chunk's rows when it reaches them
@@ -1431,6 +1614,9 @@ func (idx *requestIndex) adopt(st requestState) {
 		idx.pageOld = nil
 		idx.pairs = nil
 		idx.key = ""
+		idx.diskKnown = nil
+		idx.diskKnownLoaded = false
+		idx.evicted = nil
 	}
 	if idx.key != st.key {
 		idx.pages = map[pageKey]RequestPage{}
@@ -1480,7 +1666,47 @@ func (c *rowChunk) lastUse() uint64 {
 func (idx *requestIndex) private() *requestIndex {
 	idx.tick++
 	return &requestIndex{root: idx.root, meta: idx.meta, key: idx.key, tick: idx.tick,
-		chunks: maps.Clone(idx.chunks)}
+		chunks:          maps.Clone(idx.chunks),
+		diskKnown:       idx.diskKnown,
+		diskKnownLoaded: idx.diskKnownLoaded,
+		evicted:         maps.Clone(idx.evicted)}
+}
+
+// sourceMayHave reports whether s may hold calls at or after since. Cached
+// metadata matching (Size, Modified) answers from its exact Latest; a change
+// in (Size, Modified) forces a re-read even if Modified stayed frozen; an
+// unseen file falls back to max(Modified, Changed, Latest).
+func sourceMayHave(idx *requestIndex, s sessions.CallSource, since time.Time) bool {
+	if since.IsZero() {
+		return true
+	}
+	sinceNano := since.UnixNano()
+	if c := idx.chunks[s.Path]; c != nil {
+		if c.Source.Size == s.Size && c.Source.Modified.Equal(s.Modified) {
+			return !c.Latest.IsZero() && !c.Latest.Before(since)
+		}
+		return true
+	}
+	if k, ok := idx.evicted[s.Path]; ok {
+		if k.size == s.Size && k.modified == s.Modified.UnixNano() {
+			return k.latest != 0 && k.latest >= sinceNano
+		}
+		return true
+	}
+	if k, ok := idx.diskKnown[s.Path]; ok {
+		if k.size == s.Size && k.modified == s.Modified.UnixNano() {
+			return k.latest != 0 && k.latest >= sinceNano
+		}
+		return true
+	}
+	upper := s.Modified
+	if s.Changed.After(upper) {
+		upper = s.Changed
+	}
+	if s.Latest.After(upper) {
+		upper = s.Latest
+	}
+	return !upper.Before(since)
 }
 
 // keep takes into idx the chunks read into read, its private copy, when
@@ -1490,6 +1716,9 @@ func (idx *requestIndex) private() *requestIndex {
 func (idx *requestIndex) keep(read *requestIndex, on map[string]bool) bool {
 	if idx.root != read.root || idx.meta != read.meta || idx.key != read.key {
 		return false
+	}
+	if !idx.diskKnownLoaded && read.diskKnownLoaded {
+		idx.diskKnown, idx.diskKnownLoaded = read.diskKnown, true
 	}
 	for path, c := range read.chunks {
 		prev := idx.chunks[path]
@@ -1504,10 +1733,18 @@ func (idx *requestIndex) keep(read *requestIndex, on map[string]bool) bool {
 			c = &next
 		}
 		idx.chunks[path] = c
+		if idx.evicted != nil {
+			delete(idx.evicted, path)
+		}
 	}
 	for path := range idx.chunks {
 		if !on[path] {
 			delete(idx.chunks, path)
+		}
+	}
+	for path := range idx.evicted {
+		if !on[path] {
+			delete(idx.evicted, path)
 		}
 	}
 	return true
@@ -1562,12 +1799,16 @@ func (idx *requestIndex) save(on map[string]bool) {
 			savingDisk()
 		}
 		var kept map[string]*rowChunk
-		if toDisk(root, meta, chunks, on) == nil {
+		wrote := toDisk(root, meta, chunks, on) == nil
+		if wrote {
 			kept = onDisk(root, meta, chunks)
 		}
 		idx.Lock()
 		defer idx.Unlock()
 		idx.saving = false
+		if wrote && idx.root == root && idx.meta == meta {
+			idx.diskKnown, idx.diskKnownLoaded, idx.evicted = nil, false, nil
+		}
 		// a read since has copied the chunk with a use of its own: the same
 		// chunk while its serial is
 		for path, c := range kept {
@@ -1638,8 +1879,17 @@ func (idx *requestIndex) trim(bound int64) {
 			break
 		}
 		delete(idx.chunks, c.path)
+		if bound > 0 && c.row.Computer == "" {
+			if idx.evicted == nil {
+				idx.evicted = map[string]sourceKnown{}
+			}
+			idx.evicted[c.path] = knownOf(c.row)
+		}
 		bytes -= c.row.Bytes
 		dropped++
+	}
+	if bound == 0 {
+		idx.diskKnown, idx.diskKnownLoaded, idx.evicted = nil, false, nil
 	}
 	// a map never gives back its table: the forget's trim(0) emptied the
 	// map of a real history and kept its 853 KB for the life of the process
@@ -1935,6 +2185,26 @@ var matchKeySeeds = [2]maphash.Seed{maphash.MakeSeed(), maphash.MakeSeed()}
 // same either way.
 func matchTokens(t [6]int32) [3]int64 {
 	return [3]int64{int64(t[0]) + int64(t[3]), int64(t[1]), int64(t[2])}
+}
+
+// localMatchTokens is what a session file's call may match a gateway
+// record by, n of them: matchTokens, and, when it read from the cache, the
+// same with that read taken out of its input. An agent that
+// speaks OpenAI's protocol to the gateway and writes its file in
+// Anthropic's shape keeps prompt_tokens, which holds the cache read, as
+// input_tokens, while the gateway records the uncached part (Qoder and
+// Qoder CN, #7107: 29,351 = 1,703 + 27,648). Read by matchTokens alone,
+// such a call never paired with the record of it, and every call it made
+// through magpie was listed again as not through magpie (Toby5080 on X).
+// The rest of the key, the session, the output, the cache read and an end
+// within 2s, is the same, and the match must still be the only one both
+// ways, so a call that pairs either way is one call.
+func localMatchTokens(t [6]int32) (ways [2][3]int64, n int) {
+	k := matchTokens(t)
+	if t[2] <= 0 || t[0] < t[2] {
+		return [2][3]int64{k}, 1
+	}
+	return [2][3]int64{k, {k[0] - int64(t[2]), k[1], k[2]}}, 2
 }
 
 type matchEnd struct {
@@ -2358,34 +2628,38 @@ func matchedBlocks(gateways []*rowChunk, chunks []*rowChunk, skip refSet, respon
 			if p.Tokens[0]+p.Tokens[1]+p.Tokens[2]+p.Tokens[3] == 0 && !failed {
 				continue
 			}
-			key := matchKey{session: c.Strings[c.text(p, 13)], tokens: matchTokens(p.Tokens), failed: failed}
+			key := matchKey{session: c.Strings[c.text(p, 13)], failed: failed}
 			from, to := p.Time().Add(-2*time.Second), p.Time().Add(2*time.Second)
 			if agyLocal(c.Strings[c.text(p, 0)]) {
 				key.session, to = agyMatchSession, p.Time().Add(agyStepLongest)
 			}
 			count, at := 0, int32(0)
-			// Without a local ID either gateway partition can match. With an ID,
-			// only an unnamed gateway call can match (different IDs stay distinct).
-			for _, hasID := range []bool{false, true} {
-				if hasID && c.text(p, 11) != 0 {
-					continue
-				}
-				key.hasID = hasID
-				k, ok := groupOf[key.sum()]
-				if !ok {
-					continue
-				}
-				g := groups[k]
-				in := ends[g.off : g.off+g.n]
-				lo := sort.Search(len(in), func(i int) bool { return !in[i].at.Before(from) })
-				hi := sort.Search(len(in), func(i int) bool { return in[i].at.After(to) })
-				if hi > lo {
-					count += hi - lo
-					at = g.off + int32(lo)
-					// Range counts preserve ambiguity even for thousands of identical
-					// retries, without enumerating their Cartesian product.
-					counts[g.off+k+int32(lo)]++
-					counts[g.off+k+int32(hi)]--
+			ways, n := localMatchTokens(p.Tokens)
+			for _, tokens := range ways[:n] {
+				key.tokens = tokens
+				// Without a local ID either gateway partition can match. With an ID,
+				// only an unnamed gateway call can match (different IDs stay distinct).
+				for _, hasID := range []bool{false, true} {
+					if hasID && c.text(p, 11) != 0 {
+						continue
+					}
+					key.hasID = hasID
+					k, ok := groupOf[key.sum()]
+					if !ok {
+						continue
+					}
+					g := groups[k]
+					in := ends[g.off : g.off+g.n]
+					lo := sort.Search(len(in), func(i int) bool { return !in[i].at.Before(from) })
+					hi := sort.Search(len(in), func(i int) bool { return in[i].at.After(to) })
+					if hi > lo {
+						count += hi - lo
+						at = g.off + int32(lo)
+						// Range counts preserve ambiguity even for thousands of identical
+						// retries, without enumerating their Cartesian product.
+						counts[g.off+k+int32(lo)]++
+						counts[g.off+k+int32(hi)]--
+					}
 				}
 			}
 			if count == 1 {
@@ -2525,7 +2799,7 @@ func pairRowsIn(since, until time.Time, gateways, chunks, others []*rowChunk, id
 	for ref := range duplicateSkip.all() {
 		skip.add(ref)
 	}
-	matched := matchedBlocks(gateways, chunks, skip, pairs, since, true)
+	matched := matchedBlocks(gateways, chunks, skip, withMessagePairs(gateways, chunks, skip, pairs), since, true)
 	for gateway, local := range pairs {
 		setCodexActor(gateway.Chunk, gateway.Index, local.Chunk.codexActors.at(local.Index))
 		gateway.Chunk.setCodexCompaction(gateway.Index, compactions[local])
@@ -2797,6 +3071,7 @@ func buildRequestBlocksIn(p Period, f Filter, offset, limit int, now time.Time, 
 		}
 	}
 	out.Computers, out.Names = computerShares(computers, names)
+	out.Tools = mcpTools(f, since, p.Until(now), now, gateways)
 	var base []Point
 	var chartSince time.Time
 	chartSince, out.Bucket, base = timeline(p, now, first)
@@ -2904,11 +3179,18 @@ func pageFromLedgerAt(p Period, f Filter, offset, limit int, all Ledgered, now t
 	offset = min(offset, len(l.Rows))
 	out.Rows = l.Rows[offset:min(len(l.Rows), offset+limit)]
 	speeds := speedRank{}
+	tools := mcpTally{}
 	for _, r := range l.Rows {
 		if !r.IsRejected() && !r.IsProbe() {
 			speeds.add(&r)
 			out.Big.add(&r)
 		}
+		if f.picksMCP() && r.Kind == KindMCP {
+			tools.add(&r)
+		}
+	}
+	if f.picksMCP() {
+		out.Tools = tools.list(toolsEnd(p.Until(now), now), f.Day != "")
 	}
 	out.Speeds, out.ProviderSpeeds = speeds.result(), speeds.providers()
 	chartRows := l.Rows
@@ -3109,9 +3391,9 @@ func sessionRowPricer(cfg settings.Settings) func(Record, string) Row {
 			}
 			row.Swapped = s
 		}
-		if pr := price(r); pr != nil && r.Input+r.Output > 0 {
+		if pr := price(r); r.pricedBy(pr) {
 			row.Priced = true
-			row.Cost = r.CostAt(*pr)
+			row.Cost = r.costBy(pr)
 		}
 		row.Agent, row.Client = reportedAs(r.Agent)
 		return row

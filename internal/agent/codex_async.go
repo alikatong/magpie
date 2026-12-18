@@ -32,11 +32,13 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 
 	"github.com/pelletier/go-toml/v2"
 
+	"github.com/yetone/magpie/internal/codexcat"
 	"github.com/yetone/magpie/internal/edit"
 	"github.com/yetone/magpie/internal/lazyre"
 )
@@ -59,7 +61,7 @@ type CodexReader struct {
 
 // codexReaders are the Codexes that read the config at at: the CLI on
 // PATH, the desktop app's own (its bundled codex-cli on a Mac; the Store
-// app's on Windows, whose version magpie can't read; on Linux the
+// app's bundled codex.exe on Windows; on Linux the
 // package's resources/codex, which says its version as the CLI does:
 // codex-cli 0.166.0-alpha.5.1 in chatgpt 26.1027), the editor
 // extension's, or a WSL distro's CLI. A var so tests can name them.
@@ -81,8 +83,8 @@ var codexReaders = func(at place) []CodexReader {
 			}
 		}
 	case "windows":
-		if storeAppVersion(windowsStorePackages(), app.store, app.publisher) != "" {
-			out = append(out, CodexReader{Kind: "app"})
+		if pkg, _ := storeAppPackage(windowsStorePackages(), app.store, app.publisher); pkg != "" {
+			out = append(out, CodexReader{Kind: "app", Version: storeCodexVersion(windowsStorePackageRoot(pkg))})
 		}
 	case "linux":
 		if dir := app.linuxDir(); dir != "" {
@@ -90,6 +92,22 @@ var codexReaders = func(at place) []CodexReader {
 		}
 	}
 	return append(out, extensionCodexReaders(at.home)...)
+}
+
+// storeCodexVersion reads the Store app's own CLI, not its AppX version
+// A missing or unreadable install stays unknown to the compaction gate
+func storeCodexVersion(root string) string {
+	if !filepath.IsAbs(root) {
+		return ""
+	}
+	for _, parts := range [][]string{{root, "app", "resources", "codex.exe"}, {root, "resources", "codex.exe"}} {
+		bin := filepath.Join(parts...)
+		if _, err := os.Stat(bin); errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		return installedVersion(bin)
+	}
+	return ""
 }
 
 // extensionCodexReaders are the Codexes the editors' OpenAI extension
@@ -164,6 +182,16 @@ func bundledCodexVersion(bundle, id string) (v string, ok bool) {
 	}
 	m := plistIDRe.FindSubmatch(b)
 	return "", m != nil && strings.TrimSpace(string(m[1])) == id
+}
+
+// codexAudioAt says whether every Codex that reads the config at at knows
+// "audio" as a model's input kind (codexcat.TakesAudio, from
+// codexcat.AudioFrom): only then does magpie's catalog say a model takes
+// audio, as a word one Codex doesn't know fails its whole config. None
+// found is unknown, as for codexAsyncBlocked.
+func codexAudioAt(at place) bool {
+	rs := codexReaders(at)
+	return len(rs) > 0 && !slices.ContainsFunc(rs, func(r CodexReader) bool { return !codexcat.TakesAudio(r.Version) })
 }
 
 // codexAsyncBlocked are the readers that keep the table out: one older
@@ -423,38 +451,5 @@ func CodexAsyncHeldHere(home string) []CodexReader {
 // in it, or a threshold of their own. "" when magpie's threshold is what
 // Codex would read.
 func codexAsyncOwn(home string) string {
-	at := here(tuneHome(home))
-	path := filepath.Join(at.codexHome(), "config.toml")
-	feature, _, err := codexAsyncNow(path)
-	if err != nil || feature == nil {
-		return ""
-	}
-	var st codexAsyncStash
-	if raw := stashShared()[at.key("codex.async")]; raw != "" {
-		json.Unmarshal([]byte(raw), &st)
-	}
-	bare := "features.async_compaction"
-	switch f := feature.(type) {
-	case bool:
-		if f && st.Bool {
-			return ""
-		}
-		return bare
-	case map[string]any:
-		if t, err := edit.GetTOMLTable(path, codexAsyncTable); err != nil || t == nil {
-			return bare
-		}
-		if e, has := f["enabled"]; has {
-			if on, _ := e.(bool); !on {
-				return codexAsyncTable + ".enabled"
-			}
-		}
-		if p, has := f[codexAsyncPercent]; has {
-			if n, _ := p.(int64); st.Percent == 0 || int64(st.Percent) != n {
-				return codexAsyncTable + "." + codexAsyncPercent
-			}
-		}
-		return ""
-	}
-	return bare
+	return codexAsyncOwnAt(hostCodexConfig(home), hostCodexSyncKey(home))
 }

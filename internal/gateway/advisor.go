@@ -2,10 +2,10 @@ package gateway
 
 import (
 	"encoding/json"
+	"net/http"
 	"strings"
 
-	"github.com/tidwall/gjson"
-
+	"github.com/yetone/magpie/internal/lazyre"
 	"github.com/yetone/magpie/internal/provider"
 )
 
@@ -28,11 +28,11 @@ import (
 // whether the calling key may use one of p's models (keyAllows): the
 // advisor's model is the client's to name, and the vendor runs it on the
 // user's account, so a key held to some models is held here too.
-func advisorTools(body []byte, p provider.Provider, upstream string, wires map[string]string, allowed func(model string) bool) []byte {
+func advisorTools(r *http.Request, body []byte, p provider.Provider, upstream string, wires map[string]string, allowed func(model string) bool) []byte {
 	if !bodyHas(body, `"advisor_`) {
 		return body
 	}
-	tools := gjson.GetBytes(body, "tools")
+	tools := topGet(body, "tools")
 	if !tools.IsArray() {
 		return body
 	}
@@ -53,8 +53,9 @@ func advisorTools(body []byte, p provider.Provider, upstream string, wires map[s
 			continue
 		}
 		json.Unmarshal(t["model"], &model)
-		name, ok := advisorModel(p, model, wires)
-		if ok && allowed != nil && !allowed(advisorKeyModel(model)) {
+		id := advisorNamed(r, model)
+		name, ok := advisorModel(p, id, wires)
+		if ok && allowed != nil && !allowed(advisorKeyModel(id)) {
 			ok = false
 		}
 		if !claude || !ok {
@@ -109,11 +110,52 @@ func advisorID(model string) string {
 	return provider.CanonicalRef(unflat(model))
 }
 
+// advisorNamed resolves the advisor's agent alias, effort and context mark
+// before checking whether the upstream or magpie can serve it. Claude
+// Desktop can send its own tier id before restarting into its pick.
+func advisorNamed(r *http.Request, raw string) string {
+	m, _ := askedAt(advisorID(raw))
+	id := m
+	if id == "" {
+		return ""
+	}
+	id = unprefixed(id)
+	agent := ""
+	if r != nil {
+		agent = agentOf(r)
+		ua := r.Header.Get("User-Agent")
+		_, keyed := keyNamed(r)
+		if agent != "claude-desktop" && pathAgent(r) == "" && !keyed &&
+			desktopCodeTab.MatchString(ua) {
+			agent = "claude-desktop"
+		}
+	}
+	if agent == "claude-desktop" && claudeOwnID(id) {
+		if pick := DesktopTiers()[claudeTier(id)]; pick != "" {
+			id = advisorID(pick)
+		}
+	}
+	if inner, e := askedAt(id); e != "" {
+		id = inner
+	}
+	id = unprefixed(id)
+	if sid, ok := provider.AutoStandInFor(agent, provider.CanonicalRef(id)); ok {
+		id = sid
+	}
+	return provider.CanonicalRef(id)
+}
+
+// desktopCodeTab is the User-Agent of the Claude Code that Claude
+// Desktop's Code tab runs: its entrypoint was claude-desktop and is
+// claude-desktop-3p now ("claude-cli/2.1.295 (external,
+// claude-desktop-3p, agent-sdk/0.3.295)").
+var desktopCodeTab = lazyre.New(`^claude-cli/\S+ \(external, claude-desktop(?:-3p)?[,)]`)
+
 // advisorKeyModel is the model id a key's models are checked against for
 // an advisor named model: magpie's model id when it names one, else the
 // bare id as it was sent.
 func advisorKeyModel(model string) string {
-	model = advisorID(model)
+	model = advisorNamed(nil, model)
 	if _, m, ok := provider.Resolve(model); ok && !provider.IsGroupRef(model) {
 		return m
 	}
@@ -122,13 +164,17 @@ func advisorKeyModel(model string) string {
 
 // advisorModel is the name p's upstream knows the advisor model by, and
 // whether p can run it: one of p's models, by magpie's id, or a Claude
-// model's own id that names no provider.
+// model's own id that names no provider, or a routing group with a Claude
+// model of p's among its members (advisorInGroup).
 func advisorModel(p provider.Provider, model string, wires map[string]string) (string, bool) {
-	model = advisorID(model)
+	model = advisorNamed(nil, model)
 	if model == "" {
 		return "", false
 	}
-	if q, m, ok := provider.Resolve(model); ok && !provider.IsGroupRef(model) {
+	if provider.IsGroupRef(model) {
+		return advisorInGroup(p, model, wires)
+	}
+	if q, m, ok := provider.Resolve(model); ok {
 		if q.ID != p.ID {
 			return "", false
 		}
@@ -139,6 +185,30 @@ func advisorModel(p provider.Provider, model string, wires map[string]string) (s
 		return "", false
 	}
 	return model, anthropicModel.MatchString(model)
+}
+
+// advisorInGroup is the name p's upstream knows a routing group's advisor
+// by: the first of the group's members, in its own order, that is a
+// Claude model of p's. A group was no model of any provider here, so an
+// advisor named by one (auto/claude-opus-5-5, as Claude Code names its
+// own model on a found group) was never given to Anthropic, even on the
+// group's own Claude member: magpie ran it itself, the request went out
+// rebuilt rather than as Claude Code sent it, and its prompt cache missed
+// (kars on Discord). With no such member on p, magpie runs it as before.
+func advisorInGroup(p provider.Provider, group string, wires map[string]string) (string, bool) {
+	_, ms, ok := provider.FindGroup(group)
+	if !ok {
+		return "", false
+	}
+	for _, m := range ms {
+		if m.Provider.ID != p.ID {
+			continue
+		}
+		if name := provider.UpstreamNameIn(wires, p.ID, m.Model); anthropicModel.MatchString(name) {
+			return name, true
+		}
+	}
+	return "", false
 }
 
 // advisorNote opens the instructions Claude Code puts in the conversation

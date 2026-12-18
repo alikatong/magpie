@@ -284,6 +284,11 @@ type Record struct {
 	// /v1/magpie/usage/requests leave it out. "" for a row kept before it
 	// was recorded, a call a client reported, or magpie's own.
 	ClientIP string `json:"client_ip,omitempty"`
+	// ClientFwd is the client the proxy at ClientIP said it passed on (a
+	// forwarding header's address): shown beside ClientIP as the proxy's
+	// word, never judged by, and kept and left out wherever ClientIP is.
+	// "" for a request no proxy passed on.
+	ClientFwd string `json:"client_fwd,omitempty"`
 	// Local is true only for verified loopback gateway requests. It is used
 	// for local-session deduplication, never persisted or exported.
 	Local bool `json:"-"`
@@ -545,10 +550,50 @@ func AgentOf(ua string) string {
 			return k.ID
 		}
 	}
-	if name == "" {
+	browser := l == "mozilla" && len(ua) > len(name) && ua[len(name)] == '/'
+	if browser || libraries[l] {
+		// an SDK's own User-Agent first, the app's after it: DSH's Gemini
+		// route goes out as "google-genai-sdk/2.32.0 gl-node/v25.8.2,
+		// deepseek-harness/0.2.2-rc.5 (+https://…) dsh-profile/headless"
+		if id := agentAfter(ua); id != "" {
+			return id
+		}
+	}
+	if name == "" || browser {
 		return "other"
 	}
 	return name
+}
+
+// agentAfter is the known agent a User-Agent names after its first
+// product, among the products (not the comments) it goes on to list, or "".
+func agentAfter(ua string) string {
+	var b strings.Builder
+	depth := 0
+	for _, r := range ua {
+		switch {
+		case r == '(':
+			depth++
+		case r == ')' && depth > 0:
+			depth--
+		case depth == 0:
+			b.WriteRune(r)
+		}
+	}
+	words := strings.FieldsFunc(b.String(), func(r rune) bool { return r == ' ' || r == ',' })
+	for _, w := range words[min(1, len(words)):] {
+		name, _, _ := strings.Cut(w, "/")
+		l := strings.ToLower(name)
+		if l == "" || libraries[l] {
+			continue
+		}
+		for _, k := range knownAgents() {
+			if slices.Contains(k.Names, l) || slices.ContainsFunc(k.UA, func(p string) bool { return strings.HasPrefix(l, p) }) {
+				return k.ID
+			}
+		}
+	}
+	return ""
 }
 
 // ---- summaries --------------------------------------------------------------
@@ -906,8 +951,11 @@ func FormatCost(amountUSD float64, currency string, rate float64) string {
 
 // countCache counts r's prompt as one whose cache wasn't counted when its
 // vendor said so, or never counts it (a record kept before it said so).
+//
+// A call with no prompt counted at all (a try that failed before its
+// vendor billed it) leaves nothing out, and is not counted.
 func (t *Totals) countCache(r Record) {
-	if r.cacheNotCounted() {
+	if r.cacheNotCounted() && r.cacheUnknownIn() > 0 {
 		t.CacheUnknown += r.cacheUnknownIn()
 		t.CacheUnknownCalls++
 	}
@@ -992,14 +1040,14 @@ func (t *Totals) addFrom(row Row, price *catalog.Price) {
 			t.Rates = t.Rates.withSpeed(n, w)
 		}
 	}
-	if r.Input+r.Output == 0 {
+	if !r.billable() {
 		return
 	}
-	if price == nil {
+	if !r.pricedBy(price) {
 		t.Unpriced++
 		return
 	}
-	t.Cost += r.CostAt(*price)
+	t.Cost += r.costBy(price)
 }
 
 // LoopErrType is a record's ErrType for a reply magpie ended because the
@@ -1031,6 +1079,14 @@ func (t *Totals) count(r Record) {
 	case r.Tries > 1:
 		t.Retried++
 	}
+}
+
+// TriedOnly is whether r is a try that failed and handed its request on
+// with nothing billed: a row of its own on the Requests page, with its
+// status and the vendor's words (Dazzle_sys on X), but no call, no model
+// a session went through and nothing spent.
+func (r Record) TriedOnly() bool {
+	return r.HandedOn && r.Input+r.Output+r.CacheRead+r.CacheWrite == 0
 }
 
 // LostRequest is whether r ends a request the agent got an error for: a
@@ -1095,8 +1151,8 @@ func (g *Group) addOwn(r Record, price *catalog.Price) {
 		g.Own.Calls++
 	}
 	g.Own.Tokens += r.Input + r.Output
-	if price != nil && r.Input+r.Output > 0 {
-		g.Own.Cost += r.CostAt(*price)
+	if r.pricedBy(price) {
+		g.Own.Cost += r.costBy(price)
 	}
 }
 
@@ -1258,6 +1314,9 @@ type viaAcc struct {
 func countVias(blocks []*rowChunk, since time.Time, renames provider.Renames, base, own map[string]viaAcc, keep keptStrings) {
 	visitBlocks(blocks, since, func(r Record) {
 		if r.IsRejected() || r.IsReported() || r.Session == "" || r.Model == "" {
+			return
+		}
+		if r.TriedOnly() {
 			return
 		}
 		r.Provider, r.Model, r.Effort = keep.of(renames.Of(r.Provider, r.Time)), keep.of(r.Model), keep.of(r.Effort)

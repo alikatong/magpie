@@ -41,6 +41,9 @@ type Project struct {
 	// wrote in each server's entry there (Codex's startup_timeout_sec):
 	// one other than this is the user's
 	Startup map[string]map[string]float64 `json:"startup,omitempty"`
+	// Calls are, by the project's file, the tool timeout magpie wrote in
+	// each server's entry there, as Applied's
+	Calls map[string]map[string]float64 `json:"calls,omitempty"`
 	// MadeFiles are the files magpie made to write servers in, listed in
 	// the .gitignore and taken away again once nothing's left in them
 	MadeFiles []string `json:"madeFiles,omitempty"`
@@ -79,6 +82,11 @@ type Project struct {
 	Instr       string      `json:"instr,omitempty"`
 	InstrAgents []string    `json:"instrAgents,omitempty"`
 	InstrFiles  []InstrFile `json:"instrFiles,omitempty"`
+	// InstrWith names the projects that share one text (yue_chen_0218 on
+	// X): each project with the same InstrWith keeps the same Instr, and
+	// a change to one's reaches them all; each keeps its own InstrAgents
+	// and files. "" shares with none (project_instructions.go)
+	InstrWith string `json:"instrWith,omitempty"`
 	// Plugins are the library's plugins the project has, and for which
 	// agents: each part goes to those of them that take it in a project,
 	// beside the project's own (project_plugins.go). HookRecs are, by
@@ -114,29 +122,40 @@ type Project struct {
 // the repository's root, Gemini CLI, OpenCode, Pi, Cursor, Copilot, Antigravity,
 // Kimi Code, Goose and Grok Build, Droid — docs.factory.com/cli/configuration/
 // skills — and Cline's CLI, which reads .clinerules, .cline and .agents
-// skills folders in the workspace, @cline/shared 3.0.70) that one, so that
+// skills folders in the workspace, @cline/shared 3.0.70, and Dim, which
+// reads <cwd>/.agents/skills, arcships/dim's skills catalog) that one, so that
 // one folder serves them all. Qoder (and Qoder CN) read .qoder/skills
 // (getProjectSkillsDir, @qoder-ai/qodercli 1.1.69, whose .agents/skills
 // a setting can turn off), CodeBuddy Code .codebuddy/skills
 // (getProjectSkillsDir, @tencent-ai/codebuddy-code 2.164.0) and Command
 // Code .commandcode/skills (commandcode.ai/docs/skills), TRAE CN
 // .trae/skills (its workbench's joinPath(workspace, ".trae", "skills"),
-// 2.3.105403; docs.trae.cn/ide_skills). DeepSeek Harness
-// reads <projectRoot>/.dsh/skills and <projectRoot>/.agents/skills, the
+// 2.3.105403; docs.trae.cn/ide_skills), Juggler .juggler/skills, before
+// .agents/skills (SkillRoots in cmd/juggler/core/skills.go, v0.8.5; it
+// skips a link in either, so its own takes copies), Qwen Code .qwen/skills
+// (getSkillsBaseDirs in packages/core/src/skills/skill-manager.ts, QwenLM/
+// qwen-code 0011d3aa, with .agents/skills; createProjectResourcePaths in
+// v1.0.0-preview.2, whose .agents/skills a setting turns on). DeepSeek
+// Harness reads <projectRoot>/.dsh/skills and <projectRoot>/.agents/skills, the
 // project root being the nearest folder up from where it runs with a .git
 // in it, else that folder itself (the provider's roots and findProjectRoot,
 // @deepseek-ai/dsh-skill-filesystem 0.2.1-rc.5, mounted by dsh-base's
 // cordis.patch.yml in every profile; the same since 0.0.1-rc.3), so it is
 // given the shared one. A project folder inside a repository but not at
 // its root isn't read by dsh: run there, it looks in the repository's
-// root (#5172). MiMo Code, Crush,
-// ZCode and oh-my-pi say of no project folder magpie can rely on.
+// root (#5172). Bub reads <workspace>/.agents/skills (iter_skill_roots,
+// bub/skills.py 0.6.2). oh-my-pi's native discovery walks project ancestors
+// for .omp/skills (loadSkills, can1357/oh-my-pi e045d0a1); unlike its shared
+// .agents/skills support, the native folder does not need version 11 or
+// skills.enableAgentsProject. MiMo Code, Crush and ZCode say of no project
+// folder magpie can rely on.
 var projectSkillsDirs = map[string]string{
 	"claude":      ".claude/skills",
 	"codex":       ".agents/skills",
 	"gemini":      ".agents/skills",
 	"opencode":    ".agents/skills",
 	"pi":          ".agents/skills",
+	"omp":         ".omp/skills",
 	"cursor":      ".agents/skills",
 	"copilot":     ".agents/skills",
 	"agy":         ".agents/skills",
@@ -148,11 +167,15 @@ var projectSkillsDirs = map[string]string{
 	"cline":       ".agents/skills",
 	"dsh":         ".agents/skills",
 	"ds-bot":      ".agents/skills",
+	"dim":         ".agents/skills",
+	"bub":         ".agents/skills",
 	"qoder":       ".qoder/skills",
 	"qoder-cn":    ".qoder/skills",
 	"codebuddy":   ".codebuddy/skills",
 	"commandcode": ".commandcode/skills",
 	"trae-cn":     ".trae/skills",
+	"juggler":     ".juggler/skills",
+	"qwen":        ".qwen/skills",
 }
 
 // ProjectSkillsDir is the folder, in a project, an agent reads its skills
@@ -182,6 +205,7 @@ func (l *Library) syncProjects(res *Result) {
 }
 
 func (l *Library) syncProject(p *Project, res *Result) {
+	l.pruneSkillsOff(p)
 	if fi, err := os.Stat(p.Dir); err != nil || !fi.IsDir() {
 		if len(p.Skills) > 0 || len(p.Servers) > 0 || len(p.Subagents) > 0 || len(p.Plugins) > 0 || len(p.Hooks) > 0 || len(p.ClaudePlugins) > 0 || len(p.Pi) > 0 || len(p.ServersOff) > 0 || len(p.SkillsOff) > 0 || p.Instr != "" && len(p.InstrAgents) > 0 || p.holds() {
 			res.Problems = append(res.Problems, Problem{Agent: p.Dir, What: "project:", Error: "the folder is gone"})
@@ -217,6 +241,9 @@ func (l *Library) syncFolder(p *Project, res *Result, hubs map[string]*Server) {
 	// (projectCopies): Antigravity's on every system, and on Windows a
 	// junction, magpie's link without the right to make a symlink
 	copies := map[string]bool{}
+	// and the name each is given under, where an agent reading it drops
+	// the skill's own (skill_specname.go): one folder, one name for all
+	as := map[string]string{}
 	for name, agents := range p.Skills {
 		if s := l.skill(name); s == nil || s.Dangling { // none, or its source is gone (skill_dangling.go)
 			continue
@@ -226,6 +253,9 @@ func (l *Library) syncFolder(p *Project, res *Result, hubs map[string]*Server) {
 				e := d + "/" + name
 				want[e] = name
 				copies[e] = copies[e] || p.Copy || projectCopies(id)
+				if as[e] == "" || specAgents[id] {
+					as[e] = l.nameFor(id, name)
+				}
 			}
 		}
 	}
@@ -257,7 +287,7 @@ func (l *Library) syncFolder(p *Project, res *Result, hubs map[string]*Server) {
 	})
 	for _, e := range entries {
 		name := want[e]
-		switch err := p.place(e, name, copies[e]); {
+		switch err := p.place(e, name, copies[e], as[e]); {
 		case err == nil:
 			placed = append(placed, e)
 		case errors.Is(err, errForeign):
@@ -306,8 +336,10 @@ func (p *Project) keepOutOfGit() error {
 var errForeign = errors.New("not magpie's")
 
 // place puts a skill at e in the project: a link to the library's, or a
-// copy made again whenever the library's differs from it.
-func (p *Project) place(e, name string, asCopy bool) error {
+// copy made again whenever the library's differs from it. Given a name it
+// is a copy whose SKILL.md names it so (copyInAs).
+func (p *Project) place(e, name string, asCopy bool, named string) error {
+	asCopy = asCopy || named != ""
 	abs := filepath.Join(p.Dir, filepath.FromSlash(e))
 	// the entry is magpie's own link to the library: the folder it is in
 	// is what must be the project's
@@ -324,7 +356,7 @@ func (p *Project) place(e, name string, asCopy bool) error {
 			return nil
 		}
 		if !link {
-			current, err := copyIsFresh(abs, hashDir(realDir(skillDir(name))), false)
+			current, err := copyHolds(abs, hashDir(realDir(skillDir(name))), named, false)
 			if err != nil {
 				return err
 			}
@@ -342,7 +374,7 @@ func (p *Project) place(e, name string, asCopy bool) error {
 		}
 		return link(abs, name)
 	}
-	return copyIn(abs, name)
+	return copyInAs(abs, name, named)
 }
 
 // inside is an error when abs, links followed, isn't in the project's
@@ -439,11 +471,7 @@ func (p *Project) writeIgnore() error {
 	if err != nil {
 		return err
 	}
-	nl := "\n"
-	if strings.Contains(string(b), "\r\n") {
-		nl = "\r\n"
-	}
-	out := strings.ReplaceAll(stripIgnore(strings.ReplaceAll(string(b), "\r\n", "\n")), "\n", nl)
+	out := stripIgnore(string(b))
 	if out == string(b) {
 		return nil
 	}
@@ -493,23 +521,37 @@ func notGlobal(dir string) error {
 	if realDir(dir) == realDir(home()) {
 		return fmt.Errorf("the home folder's skills are every project's: give skills to the agents themselves instead")
 	}
-	for _, t := range everyTarget() {
+	// each path followed once, not once for each pair: every agent's
+	// folder against every project folder name was ~16% of
+	// internal/library's link lookups (#6903)
+	skillsDirs := map[string]string{} // the real path, by the name in dir
+	for _, d := range projectSkillsDirs {
+		skillsDirs[d] = realDir(filepath.Join(dir, filepath.FromSlash(d)))
+	}
+	mcpFiles := map[string]string{}
+	for _, f := range projectMCPFiles {
+		mcpFiles[f.rel] = realDir(filepath.Join(dir, filepath.FromSlash(f.rel)))
+	}
+	targets := everyTarget()
+	for _, t := range targets {
 		if t.Skills == "" {
 			continue
 		}
-		for _, d := range projectSkillsDirs {
-			if realDir(filepath.Join(dir, filepath.FromSlash(d))) == realDir(t.Skills) {
+		r := realDir(t.Skills)
+		for d, real := range skillsDirs {
+			if real == r {
 				return fmt.Errorf("%s in there is %s's own skills folder", d, t.Agent.Name)
 			}
 		}
 	}
-	for _, t := range everyTarget() {
+	for _, t := range targets {
 		if t.MCP == nil {
 			continue
 		}
-		for _, f := range projectMCPFiles {
-			if realDir(filepath.Join(dir, filepath.FromSlash(f.rel))) == realDir(t.MCP.Path) {
-				return fmt.Errorf("%s in there is %s's own MCP file", f.rel, t.Agent.Name)
+		r := realDir(t.MCP.Path)
+		for rel, real := range mcpFiles {
+			if real == r {
+				return fmt.Errorf("%s in there is %s's own MCP file", rel, t.Agent.Name)
 			}
 		}
 	}
@@ -562,6 +604,8 @@ func RemoveProject(dir string, keep bool) (*Result, error) {
 		if p == nil {
 			return fmt.Errorf("no project %s", dir)
 		}
+		// the projects it shared its instructions with keep them
+		l.leaveInstrWith(p)
 		if keep {
 			l.Projects = slices.DeleteFunc(l.Projects, func(x *Project) bool { return x == p })
 			return nil
@@ -689,6 +733,8 @@ type ProjectView struct {
 	Instr       string   `json:"instr"`
 	InstrAgents []string `json:"instrAgents"`
 	InstrFiles  []string `json:"instrFiles"`
+	// InstrWith are the other projects that share its instructions
+	InstrWith []string `json:"instrWith"`
 	// Plugins are the library's plugins the project has, for the agents
 	// named
 	Plugins map[string][]string `json:"plugins"`
@@ -715,6 +761,9 @@ type ProjectView struct {
 	// read-only (#7245)
 	Own     map[string][]OwnResource `json:"own,omitempty"`
 	Missing bool                     `json:"missing,omitempty"` // the folder is gone
+	// DshRoot is where dsh reads project skills when this folder is below
+	// that root, so the page can explain why its local skills don't reach it
+	DshRoot string `json:"dshRoot,omitempty"`
 	// Problems are, by skill ("" for the project's own), what couldn't be done
 	Problems map[string]string `json:"problems,omitempty"`
 }
@@ -749,6 +798,10 @@ func projectViews(l *Library, problems []Problem) []ProjectView {
 		for _, f := range p.InstrFiles {
 			v.InstrFiles = append(v.InstrFiles, f.Path)
 		}
+		v.InstrWith = []string{}
+		for _, q := range l.instrSharing(p) {
+			v.InstrWith = append(v.InstrWith, q.Dir)
+		}
 		v.Subagents = map[string][]string{}
 		for k, a := range p.Subagents {
 			v.Subagents[k] = append([]string{}, a...)
@@ -773,6 +826,7 @@ func projectViews(l *Library, problems []Problem) []ProjectView {
 			v.Missing = true
 		} else {
 			v.Own = p.ownResources()
+			v.DshRoot = dshProjectRoot(p.Dir)
 		}
 		for _, x := range problems {
 			if x.Agent == p.Dir {

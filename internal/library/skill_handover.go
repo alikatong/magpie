@@ -89,7 +89,7 @@ func readsSharedHere(ts []*Target) []string {
 	sh := realDir(sharedSkillsDir())
 	var out []string
 	for _, t := range ts {
-		if t.Skills != "" && !t.Gone && t.Desktop == nil && (t.readsSharedDir() || realDir(t.Skills) == sh) {
+		if t.Skills != "" && !t.Gone && !t.indexed() && (t.readsSharedDir() || realDir(t.Skills) == sh) {
 			out = append(out, t.Agent.ID)
 		}
 	}
@@ -124,10 +124,10 @@ func handOver(l *Library, found *[]FoundSkill, ts []*Target, name string) (left 
 	// nothing once it moves, and the library gives the agent its own
 	var strays []string
 	for _, t := range ts {
-		if t.Skills == "" || t.Desktop != nil || realDir(t.Skills) == sh {
+		if t.Skills == "" || t.indexed() || realDir(t.Skills) == sh {
 			continue
 		}
-		q := filepath.Join(t.Skills, name)
+		q := skillEntry(t, name)
 		if linked(q) && !ours(q, name) && realDir(q) == r {
 			strays = append(strays, q)
 			agents = append(agents, t.Agent.ID)

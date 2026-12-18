@@ -12,7 +12,6 @@ import (
 // Library (SSNQT on X). A new agent fails TestEveryAgentInLibrary until it
 // gets a target or a line here.
 var noLibrary = map[string]string{
-	"claude-science":    "not looked at (#5897)",
 	"openchamber":       "not looked at (#5897)",
 	"mothx":             "not looked at (#5897)",
 	"penguin":           "not looked at (#5897)",
@@ -29,16 +28,21 @@ var noLibrary = map[string]string{
 	"muse":              "not looked at (#5897)",
 	"empryo":            "not looked at (#5897)",
 	"nanobot":           "not looked at (#5897)",
-	"ante":              "not looked at (#5897)",
 	"astrbot":           "not looked at (#5897)",
 	"qwenpaw":           "not looked at (#5897)",
 	"pencil":            "not looked at (#5897)",
 	"openpencil":        "not looked at (#5897)",
 	"newmax":            "not looked at (#5897)",
+	"popagent":          "has its own MCP servers and skills folder settings, not looked at (#5897)",
 	"raycast":           "not looked at (#5897)",
+	"tinycast":          "has its own MCP servers in its Settings, not looked at (#5897)",
+	"wox":               "has its own MCP servers and skills in its AI settings, not looked at (#5897)",
+	"nextai-translator": "a translator: no MCP servers, skills or instructions",
+	"deeptutor":         "has its own MCP servers (data/user/settings/mcp.json) and skills, not looked at (#5897)",
+	"copilot-app":       "reads Copilot CLI's ~/.copilot, whose row the Library has; what the app reads there not looked at (#5897)",
 	"kirocrew":          "not looked at (#5897)",
 	"t3code":            "not looked at (#5897)",
-	"openmausbot":       "not looked at (#5897)",
+	"orca":              "runs Codex and Claude Code, which have their own; Claude Code's target writes the accounts Orca manages too (agent.OrcaClaudeConfigs)",
 	"snow":              "not looked at (#5897)",
 	"aionui":            "not looked at (#5897)",
 	"cherrystudio":      "not looked at (#5897)",
@@ -51,8 +55,8 @@ var noLibrary = map[string]string{
 	"shelley":           "not looked at (#5897)",
 	"kun":               "not looked at (#5897)",
 	"nowledge-mem":      "a memory app: its own AI only, no skills or MCP servers of an agent's",
-	"dim":               "not looked at (#5897)",
 	"open-code-review":  "a review CLI with its own fixed tools, not a coding agent; whether it reads skills or MCP not looked at",
+	"infinitary":        "with its Global instructions and skills switch on, reads ~/.agents/skills, ~/.claude/skills and ~/AGENTS.md, ~/.claude/CLAUDE.md or ~/.codex/AGENTS.md (its docs/personal-resources.md), which the Library's own rows write",
 }
 
 func TestEveryAgentInLibrary(t *testing.T) {

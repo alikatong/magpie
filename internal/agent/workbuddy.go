@@ -43,6 +43,7 @@ import (
 	"github.com/yetone/magpie/internal/appdir"
 	"github.com/yetone/magpie/internal/catalog"
 	"github.com/yetone/magpie/internal/edit"
+	"github.com/yetone/magpie/internal/filememo"
 	"github.com/yetone/magpie/internal/gateway"
 	"github.com/yetone/magpie/internal/provider"
 )
@@ -135,10 +136,18 @@ type workbuddyDoc struct {
 }
 
 func workbuddyRead(path string) (workbuddyDoc, error) {
-	var d workbuddyDoc
 	b, err := edit.Read(path)
-	if err != nil || len(bytes.TrimSpace(b)) == 0 {
-		return d, err
+	if err != nil {
+		return workbuddyDoc{}, err
+	}
+	return workbuddyParse(b)
+}
+
+// workbuddyParse is models.json's bytes, b, as workbuddyRead reads them.
+func workbuddyParse(b []byte) (workbuddyDoc, error) {
+	var d workbuddyDoc
+	if len(bytes.TrimSpace(b)) == 0 {
+		return d, nil
 	}
 	if bytes.TrimSpace(b)[0] == '[' {
 		return d, json.Unmarshal(b, &d.models)
@@ -208,9 +217,17 @@ func workbuddyPart(path string) string {
 }
 
 // workbuddyWired reports whether models.json has magpie's models.
+//
+// It is asked on each window poll, for WorkBuddy's row and CodeBuddy
+// Code's: the answer is kept while models.json stays the same, which
+// WorkBuddy's 180 KB list was parsed whole again for (34 MB of a live
+// magpie's allocations in 35 minutes).
 func workbuddyWired(path string) bool {
-	d, _ := workbuddyRead(path)
-	return slices.ContainsFunc(d.models, func(raw json.RawMessage) bool { _, ok := workbuddyMine(raw); return ok })
+	on, _ := filememo.Read("workbuddy wired", path, func(b []byte) (bool, error) {
+		d, _ := workbuddyParse(edit.TrimBOM(b))
+		return slices.ContainsFunc(d.models, func(raw json.RawMessage) bool { _, ok := workbuddyMine(raw); return ok }), nil
+	})
+	return on
 }
 
 // workbuddyWrite puts magpie's models into models.json (on) or takes them
@@ -410,7 +427,7 @@ func buddyWriteAt(path, agent string, on bool, where place) error {
 // "name:id" whenever the two differ (its renderer's getModelDisplayName,
 // 5.5.6), so magpie's catalog id put the provider back after every name
 // the user had asked to see without it ("GLM-5.3:workbuddy/glm-5.3",
-// elis_pina on X). With Provider in model names Off or Own (LabelsFor),
+// elis_pina on X). With Provider in model names Off, Own or ID (LabelsFor),
 // WorkBuddy and WorkBuddy AI are given the name as the id too, and show
 // it alone; the gateway takes a name back to its model by the agent's key
 // (provider.AgentNamed). Else, and for a magpie on another machine (whose
@@ -422,7 +439,7 @@ func buddyIDs(agent string, models []catalog.Model, away bool) func(catalog.Mode
 	if agent != "workbuddy" && agent != "workbuddy-ai" || away {
 		return catalogID
 	}
-	if mode := provider.SuffixModeFor(agent); mode != provider.SuffixOff && mode != provider.SuffixOwn {
+	if mode := provider.SuffixModeFor(agent); mode != provider.SuffixOff && mode != provider.SuffixOwn && mode != provider.SuffixID {
 		return catalogID
 	}
 	// a name two models share, or one that is another model's id, stays

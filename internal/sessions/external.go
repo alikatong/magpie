@@ -140,15 +140,17 @@ func externalSession(e ExternalSession, names map[string]string) Session {
 
 // desktopExternalTitles are the names an app saved for its sessions among
 // external, by Agent|ID: Claude Desktop's (DesktopTitles), PI-Desktop's
-// (PIDesktopTitles, #1967). They come before the gateway's recorded first
-// prompt.
+// (PIDesktopTitles, #1967) and Orca's (orcaTitlesFor). They come before the
+// gateway's recorded first prompt.
 func desktopExternalTitles(external []ExternalSession) map[string]string {
-	var ids, pi []string
+	var ids, pi, orca []string
 	for _, e := range external {
 		if e.Agent == "claude-desktop" {
 			ids = append(ids, e.ID)
 		} else if isPIDesktop(e.Agent) {
 			pi = append(pi, e.ID)
+		} else if orcaAgentBit(e.Agent) != 0 {
+			orca = append(orca, e.Agent+":"+e.ID)
 		}
 	}
 	out := map[string]string{}
@@ -162,6 +164,10 @@ func desktopExternalTitles(external []ExternalSession) map[string]string {
 				out[e.Agent+"|"+e.ID] = name
 			}
 		}
+	}
+	for k, n := range orcaTitlesFor(orca) {
+		agent, id, _ := strings.Cut(k, ":")
+		out[agent+"|"+id] = n.name
 	}
 	return out
 }
@@ -179,13 +185,13 @@ type ExternalDayUsage struct {
 // st itself is not written: its Days and Sessions may be kept for the next
 // read (keptStats), so what is changed is copied first.
 func MergeExternalStats(st Stats, days []ExternalDayUsage, external []ExternalSession) Stats {
-	oldFirst, _ := time.ParseInLocation(time.DateOnly, st.From, time.Local)
+	oldFirst, _ := time.ParseInLocation(time.DateOnly, st.From, Local())
 	for _, d := range days {
 		if d.Date <= st.To && (st.From == "" || d.Date < st.From) {
 			st.From = d.Date
 		}
 	}
-	first, _ := time.ParseInLocation(time.DateOnly, st.From, time.Local)
+	first, _ := time.ParseInLocation(time.DateOnly, st.From, Local())
 	if !oldFirst.IsZero() && !first.Equal(oldFirst) {
 		// noted, not written into a copy of every session
 		st.shift += int(math.Round(oldFirst.Sub(first).Hours() / 24))
@@ -225,8 +231,10 @@ func MergeExternalStats(st Stats, days []ExternalDayUsage, external []ExternalSe
 		}
 	}
 	names := desktopExternalTitles(external)
-	// the gateway's go beside Sessions, not into a copy of them (#2278)
-	st.gateway = slices.Clip(st.gateway)
+	// the gateway's go beside Sessions, not into a copy of them (#2278),
+	// in a list made once to size: grown a session at a time it was made
+	// about five times over, ~9 MB at each start for a few thousand
+	st.gateway = slices.Grow(slices.Clip(st.gateway), len(external))
 	for _, e := range external {
 		if e.ID == "" || e.Agent == "" {
 			continue
@@ -234,7 +242,7 @@ func MergeExternalStats(st Stats, days []ExternalDayUsage, external []ExternalSe
 		s := Summary{Key: e.Agent + ":" + e.ID, Agent: e.Agent, ID: e.ID, Title: cmp.Or(names[e.Agent+"|"+e.ID], e.Title), Gateway: true, Last: e.Last, Tokens: e.Tokens, Cost: e.Cost, Priced: true, Models: []string{}, Days: []int{}}
 		perDay := map[int]*summaryDay{}
 		for _, u := range e.Daily {
-			day, err := time.ParseInLocation(time.DateOnly, u.Date, time.Local)
+			day, err := time.ParseInLocation(time.DateOnly, u.Date, Local())
 			if err != nil {
 				continue
 			}

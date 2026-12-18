@@ -353,12 +353,12 @@ func identityOf(k Key, keys []Key, now time.Time) (Identity, error) {
 		return Identity{}, &Refused{Why: fmt.Sprintf("the gateway key %q names an account group, and magpie can't read its account groups now: %v", k.Name, err)}
 	}
 	k.Accounts = accounts
-	who := Identity{KeyID: k.ID, KeyName: k.Name, Limit: k.Limit, More: k.More, Models: HeldModels(k.Models, k.Accounts), Aliases: k.Aliases, AccountModels: len(k.Models) == 0 && picksAccounts(k.Accounts), Accounts: k.Accounts, MCP: k.MCP, Quotas: k.Quotas, ReadOnly: k.ReadOnly, Browser: k.Browser, Admin: adminOf(k), Memory: memoryOf(k), Expires: k.Expires, Issues: k.Issues && k.Issuer == "" && !k.Browser, MaxConcurrency: k.MaxConcurrency, ServiceTier: k.ServiceTier, Redact: k.Redact, Routing: k.Routing}
+	who := Identity{KeyID: k.ID, KeyName: k.Name, Limit: k.Limit, More: k.More, Models: HeldModels(k.Models, k.Accounts), Aliases: k.Aliases, AccountModels: len(k.Models) == 0 && picksAccounts(k.Accounts), Accounts: k.Accounts, MCP: k.MCP, Quotas: k.Quotas, ReadOnly: k.ReadOnly, Browser: k.Browser, Admin: adminOf(k), Memory: memoryOf(k), Library: libraryOf(k), Kinds: k.Kinds, Expires: k.Expires, Issues: k.Issues && k.Issuer == "" && !k.Browser, MaxConcurrency: k.MaxConcurrency, NoQueue: k.NoQueue, MaxSessions: k.MaxSessions, ServiceTier: k.ServiceTier, Redact: k.Redact, Routing: k.Routing}
 	// the default key as Default tells it: marked LAN, or the id the
 	// settings name (settings read only for an unmarked key)
 	who.Default = k.LAN || (k.ID != "" && settings.Shared().LANKeyID == k.ID)
 	if who.Default {
-		who.Admin, who.Memory = "", false
+		who.Admin, who.Memory, who.Library, who.Kinds = "", false, "", false
 	}
 	if k.Issuer == "" {
 		return who, nil
@@ -373,7 +373,11 @@ func identityOf(k Key, keys []Key, now time.Time) (Identity, error) {
 	}
 	pModels := HeldModels(p.Models, p.Accounts)
 	who.AccountModels = len(k.Models) == 0 && len(p.Models) == 0 && (picksAccounts(k.Accounts) || picksAccounts(p.Accounts))
-	if len(pModels) > 0 {
+	switch {
+	case who.ModelsOff() || slices.Equal(pModels, []string{NoModels}):
+		// no model, either's: none of the two's
+		who.Models, who.AccountModels = []string{NoModels}, false
+	case len(pModels) > 0:
 		if who.Models = foldModels(who.Models, pModels); len(who.Models) == 0 {
 			return Identity{}, &Refused{Why: fmt.Sprintf("the gateway key %q may use none of its models now: the key it was issued under no longer lets it", k.Name)}
 		}
@@ -392,7 +396,7 @@ func identityOf(k Key, keys []Key, now time.Time) (Identity, error) {
 	if !p.Expires.IsZero() && (who.Expires.IsZero() || p.Expires.Before(who.Expires)) {
 		who.Expires = p.Expires
 	}
-	who.Issuer = &Identity{KeyID: p.ID, KeyName: p.Name, Limit: p.Limit, More: p.More, MCP: p.MCP, MaxConcurrency: p.MaxConcurrency}
+	who.Issuer = &Identity{KeyID: p.ID, KeyName: p.Name, Limit: p.Limit, More: p.More, MCP: p.MCP, MaxConcurrency: p.MaxConcurrency, NoQueue: p.NoQueue, MaxSessions: p.MaxSessions}
 	return who, nil
 }
 
@@ -407,7 +411,8 @@ func identityOf(k Key, keys []Key, now time.Time) (Identity, error) {
 // expression m is covered only by itself or by "*", as no glob can be
 // shown to take all it names.
 func covered(patterns []string, m string) bool {
-	if len(patterns) == 0 {
+	if len(patterns) == 0 || m == NoModels {
+		// no model is within every list
 		return true
 	}
 	if IsPattern(m) {
@@ -524,7 +529,7 @@ func foldUsed(child, issuer []string) []string {
 	byProvider := func(as []string) map[string][]string {
 		m := map[string][]string{}
 		for _, a := range as {
-			if p, _, ok := strings.Cut(strings.ToLower(strings.TrimSpace(a)), "/"); ok {
+			if p, _ := cutEntry(strings.ToLower(a)); p != "" {
 				m[p] = append(m[p], a)
 			}
 		}
@@ -533,13 +538,13 @@ func foldUsed(child, issuer []string) []string {
 	cs, ps := byProvider(child), byProvider(issuer)
 	var out []string
 	for _, a := range child {
-		p, _, _ := strings.Cut(strings.ToLower(strings.TrimSpace(a)), "/")
+		p, _ := cutEntry(strings.ToLower(a))
 		if _, named := ps[p]; !named || slices.ContainsFunc(ps[p], func(x string) bool { return strings.EqualFold(x, a) }) {
 			out = append(out, a)
 		}
 	}
 	for _, a := range issuer {
-		p, _, _ := strings.Cut(strings.ToLower(strings.TrimSpace(a)), "/")
+		p, _ := cutEntry(strings.ToLower(a))
 		mine := slices.ContainsFunc(cs[p], func(x string) bool {
 			return slices.ContainsFunc(ps[p], func(y string) bool { return strings.EqualFold(x, y) })
 		})
@@ -556,7 +561,7 @@ func (who Identity) allowsEntry(a string) bool {
 	if Excluded(a) {
 		return true
 	}
-	p, ref, _ := strings.Cut(a, "/")
+	p, ref := cutEntry(a)
 	return who.AllowsAccount(p, ref)
 }
 

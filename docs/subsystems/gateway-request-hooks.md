@@ -42,7 +42,7 @@ reply it asked for). A rolled-back hook counts as failed and gets no `onResponse
 for that request. It cannot reject requests or register tools. The synchronous middleware API remains available separately.
 
 Context fields: `protocol` (`chat`, `responses`, `anthropic`, `gemini`), `model`,
-`stream`, `path`, `origin`, `agent`, `caller`, `session`, `cwd`, `query`, `kind`, package `options`, private
+`stream`, `path`, `origin`, `key`, `agent`, `caller`, `session`, `cwd`, `query`, `kind`, package `options`, private
 request `state`, an `AbortSignal` and `report(code, bytes)`. Headers and client
 credentials are not forwarded to the hook. Query extraction keeps original model
 input intact while excluding client environment/instruction notices from recall.
@@ -85,11 +85,22 @@ agents beyond `local` checks `magpie-key`, never `gateway-key`
 (plugins#526). Hosts before `magpie-key` (v0.1.2208) sent `gateway-key` for
 the sharing key too, so a plugin that trusts only `local` sees both as
 not local, as before. Forwarded traffic stays
-remote even with `MAGPIE_TRUST_PROXY=1`. No key, key name, peer address or
+remote even with `MAGPIE_TRUST_PROXY=1`. No key secret, peer address or
 client-supplied origin claim is exposed. Missing origin on an older host means
 unknown. This classification is not a user identity; plugins that export
 conversations must obtain their own explicit opt-in and default to skipping
 non-local or unknown origins. It is available in both lifecycle callbacks.
+
+`key` is `{id, name}`, the gateway key the request authenticated with, as
+Gateway keys lists it (`hookKey` in `internal/gateway/middleware.go`, from
+`access.Caller`): set with `magpie-key` and with a named key's
+`gateway-key`, absent for a request with no key. It never holds the
+secret. A plugin uses it to leave one key's requests alone, such as an
+app's own background model wired to magpie under its own key (plugins#1772,
+Nowledge Mem's organising model). It is a label the owner chose, not a
+person: the key can be shared or renamed. `TestAsyncGatewayOrigin` checks
+it in both callbacks for every origin and that no hook's context holds the
+key's secret.
 
 The `gatewayTimeoutMs` option is an integer from 100 to 30000 ms (default
 1000 ms); a value outside the range is clamped to the nearer bound, and one that
@@ -97,12 +108,15 @@ isn't an integer gets the default. The request hook chain's budget is the hooks'
 timeouts summed within two to ten seconds, or the longest hook's own timeout when
 that is longer, so a slow deep recall configured for 15 seconds gets them (#5890,
 plugins#926). Starting the host, including waiting for one already starting
-during provider discovery, is bounded to eleven seconds; the whole run (startup
-and the request RPC) to the budget plus one second, never under eleven seconds
-(`gatewayWait` in `gateway.go`, which mirrors host.js's `gatewayTimeout` and
-`gatewayBudget`). With every hook at 10000 ms or less both are the one
-eleven-second limit they always were. The first request waits within that budget
-rather than skipping its hook because startup holds the host lock. Client cancellation aborts the wait
+during provider discovery, is bounded to eleven seconds; the request RPC, from
+when the host has started, to the budget plus one second, never under eleven
+seconds (`gatewayWait` in `gateway.go`, which mirrors host.js's `gatewayTimeout`
+and `gatewayBudget`). The host's chain counts its budget from when it has the
+request, so the RPC's wait starts there too: when it counted the start as well,
+a first request after a slow start lost every hook's change, the ones done in
+time included (#7379). `GatewaySignIn` waits the same way. The first request
+waits for the start rather than skipping its hook because startup holds the
+host lock. Client cancellation aborts the wait
 and request-hook I/O. Hooks run in
 plugin order. Failure keeps the last accepted request; diagnostics contain fixed
 outcome codes and byte counts rather than private content.
@@ -139,7 +153,7 @@ behind the gateway, one is signed out now and then). `event` is
 `{provider, providerName, account, state, endsAt?}`: the provider's id and
 name, the account's label as the Providers page shows it (its email for most
 sign-ins), and `state` `signed-out`, or `ending` with `endsAt` (an ISO time)
-for a Claude sign-in within three days of its end. No token, credential mark
+for a Claude sign-in within seven days of its end. No token, credential mark
 or vendor text is sent. `ctx` has the package `options` and an `AbortSignal`;
 each hook gets its own timeout (`gatewayTimeoutMs`) within the chain's budget,
 and one that throws or times out is logged and holds up none after it.
@@ -149,7 +163,8 @@ The accounts and the test are the app's sign-in alert's
 account in use of a subscription switched on whose row says Sign in again
 (any mark on a Claude, Copilot or plugin account; a built-in's revoked or
 refused sign-in, ChatGPT's `token_revoked` and refused refresh among them),
-told once until it is usable again. The magpie serving the gateway looks a
+told once until it has read usable for 30 minutes (`signInSettles`). The
+magpie serving the gateway looks a
 minute after it starts and every two minutes after
 (`keepHooksToldOfSignIns`, `tellHooksOfSignIns` in
 `internal/gateway/signin_hooks.go`), reading magpie's own files only. What
@@ -166,6 +181,16 @@ to load a hooks file without `onRequest`.
 Host request state is limited to 128 runs and expires after 15 minutes. The
 response RPC has the request RPC's limit (the budget plus one second, at least
 eleven seconds); each callback uses the configured bounded hook timeout. Request-owned state is released after notification.
+
+The host answers the request RPC over one stdout line, which Go reads up to
+`maxWireLine` (32 MiB, told to the host at init as `lineMax`); a longer line
+used to kill the shared host and every plugin's request with it (#5699). When
+no hook changed the request, the answer is `{id, token, unchanged: true}` with
+no body, and the gateway sends the caller's own bytes, as it does with no hook
+installed. A changed body that makes the answer longer than the line gives up
+that hook run: the request goes on unchanged, its run is closed and gets no
+`onResponse`, and a warning is logged. Any other answer or event too long for
+a line fails only its own call (#7306): a plugin's error text, an RPC result.
 
 ## Sources and verification
 
@@ -190,6 +215,17 @@ eleven seconds); each callback uses the configured bounded hook timeout. Request
   first (`imageShownLater`, the latest copy kept); then the oldest go,
   with every earlier copy of one; the latest user message's are kept, and
   a request with no cap or within it goes as the same bytes. Session files are never touched.
+  A provider given an image size (`ImageSide`, the editor's Advanced ›
+  Image size, `magpie provider set <id> image-size=1024`; loved0ln on X)
+  has every inline image of its requests fitted to that long edge and
+  written again as small as it goes before the caps above are met
+  (`image_shrink.go`, `imagesShrunk`): the whole conversation's, a
+  tool_result's too, in Messages, Chat, Responses, Gemini and Code
+  Assist, on the plugin passthrough as well, through `fitAll`'s cache,
+  budget and workers. An image at a URL, one that wouldn't come out
+  smaller and, with no size set, every one goes as it came, and the rest
+  of the body byte for byte. The native route (`native.go`) sends bodies
+  as they came and is not fitted.
 - `internal/gateway/gateway_hooks.go`: bounded response observation and
   `gatewayReply`, a stream made one reply.
 - `internal/gateway/signin_hooks.go`: sign-in events, and
@@ -202,6 +238,11 @@ eleven seconds); each callback uses the configured bounded hook timeout. Request
   8000 ms hooks still sharing ten seconds, an over-long timeout
   clamped, caller cancellation under a long budget, and the Go mirror of the
   budget.
+  `internal/plugin/gateway_wire_test.go`: a body over 32 MiB that no hook
+  changed, one whose hook timed out, and one a hook grew past the line each
+  keep the request and the host; a small rewrite still arrives; and
+  `TestPluginAnswerTooLongFailsThatCallOnly` fails only a fetch whose error
+  text is over the line.
   `TestGatewaySignInHook` (a sign-in-only hook, options, a throwing hook)
   and `TestRevokedAccountToldToHooksOnce` (a revoked ChatGPT account told
   once, not before a hook is installed, with no token) guard sign-ins.

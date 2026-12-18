@@ -79,7 +79,7 @@ func cloneOf(r *http.Request) string {
 // cloneByPrompt is the clone whose own words begin one of body's system
 // blocks, "" when none's do.
 func cloneByPrompt(body []byte) string {
-	sys := gjson.GetBytes(body, "system")
+	sys := topGet(body, "system")
 	var texts []string
 	switch {
 	case sys.Type == gjson.String:
@@ -117,7 +117,7 @@ func withClone(r *http.Request, from provider.Protocol, body []byte) *http.Reque
 	if c.agent != usage.AgentOf(r.Header.Get("User-Agent")) || c.via != "" || pathAgent(r) != "" {
 		return r
 	}
-	if id, ok := strings.CutPrefix(callerKey(r), Token+"-"); ok && id != "" {
+	if id, ok := keyNamed(r); ok && id != "" {
 		return r
 	}
 	agent := cloneByPrompt(body)

@@ -64,6 +64,9 @@ type claudeLocal struct {
 	Servers []string `json:"servers,omitempty"`
 	// Off are the names magpie put in its disabledMcpServers
 	Off []string `json:"off,omitempty"`
+	// Call is the tool timeout magpie wrote in the hub's entry there
+	// (callKeys): one other than it is the user's
+	Call float64 `json:"call,omitempty"`
 }
 
 // claudeRoot is the key Claude Code keeps dir's project under: the main
@@ -145,6 +148,8 @@ func (l *Library) projectHubs(p *Project) map[string]*Server {
 			}
 		}
 		hs.URL += url.PathEscape(gateway.HubProjectSep + projectKey(p.Dir))
+		// the project's own servers' call timeouts, beside the agent's
+		hs.CallTimeout = hubEntryCall(l.hubServers(id + gateway.HubProjectSep + projectKey(p.Dir)))
 		out[id] = hs
 	}
 	return out
@@ -205,7 +210,7 @@ func (l *Library) syncClaudeLocal(p *Project, hub *Server, fail func(what string
 		return
 	}
 	base := "projects." + k
-	if _, there := edit.GetJSONRaw(path, base); !there && (hub != nil || len(want) > 0) {
+	if !edit.HasJSON(path, base) && (hub != nil || len(want) > 0) {
 		if err := edit.SetJSON(path, edit.KV{Path: base, Value: claudeDefaults()}); err != nil {
 			fail("claude", err)
 			return
@@ -213,7 +218,7 @@ func (l *Library) syncClaudeLocal(p *Project, hub *Server, fail func(what string
 	}
 	rec := &claudeLocal{Root: root}
 	if p.Claude != nil {
-		rec.Servers, rec.Off = p.Claude.Servers, p.Claude.Off
+		rec.Servers, rec.Off, rec.Call = p.Claude.Servers, p.Claude.Off, p.Claude.Call
 	}
 	// the hub's entry
 	var servers []string
@@ -237,14 +242,20 @@ func (l *Library) syncClaudeLocal(p *Project, hub *Server, fail func(what string
 			}
 		}
 		if hub != nil {
-			if err := edit.SetJSON(path, edit.KV{Path: base + ".mcpServers." + hub.Name, Value: (&mcpFile{Format: fmtClaude}).merged(hub, old)}); err != nil {
+			f := &mcpFile{Format: fmtClaude}
+			hub = withWrote(hub, timesWrote{call: rec.Call})
+			if err := edit.SetJSON(path, edit.KV{Path: base + ".mcpServers." + hub.Name, Value: f.merged(hub, old)}); err != nil {
 				fail("claude", err)
 			} else {
 				servers = append(servers, hub.Name)
+				rec.Call = f.callWritten(hub, old)
 			}
 		}
 	}
 	rec.Servers = servers
+	if hub == nil || !slices.Contains(servers, hub.Name) {
+		rec.Call = 0
+	}
 	// the servers turned off: the user's own names there stay theirs
 	var cur []string
 	if raw, ok := edit.GetJSONRaw(path, base+".disabledMcpServers"); ok {
@@ -362,6 +373,23 @@ func (l *Library) syncCodexOff(p *Project, fail func(what string, err error)) {
 // own settings for it from, which it keeps out of git itself.
 const claudeSettingsRel = ".claude/settings.local.json"
 
+// pruneSkillsOff lets a project's off go once the skill isn't on for that
+// agent in the library any more (turned off, or the skill removed): left,
+// it hung on as an empty row and came back when the agent was given the
+// skill again (Morganwan90, #8592). Overrides stays as it is, for
+// syncSkillsOff to take magpie's own skillOverrides entries out of the file.
+func (l *Library) pruneSkillsOff(p *Project) {
+	for name, ids := range p.SkillsOff {
+		s := l.skill(name)
+		ids = slices.DeleteFunc(ids, func(id string) bool { return s == nil || !slices.Contains(s.Agents, id) })
+		if len(ids) == 0 {
+			delete(p.SkillsOff, name)
+		} else {
+			p.SkillsOff[name] = ids
+		}
+	}
+}
+
 // syncSkillsOff keeps skillOverrides.<skill> = "off" in the project's
 // .claude/settings.local.json for each skill the project turns off for
 // Claude Code; one the user set there themselves stays theirs.
@@ -435,7 +463,14 @@ func (p *Project) dropMadeFile(rel string) {
 	if strings.HasSuffix(rel, ".toml") {
 		format = fmtCodex
 	}
-	if blankFile(abs, format) {
+	blank := blankFile(abs, format)
+	if !blank && rel == projectHookFiles["cursor"] {
+		// the "version": 1 magpie wrote with Cursor's hooks is not the user's
+		doc, err := edit.Read(abs)
+		doc = edit.TrimBOM(doc)
+		blank = err == nil && json.Valid(doc) && canonical(doc) == `{"version":1}`
+	}
+	if blank {
 		if err := os.Remove(abs); err != nil && !os.IsNotExist(err) {
 			return
 		}

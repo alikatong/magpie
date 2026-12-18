@@ -6,7 +6,8 @@
 // which agents it is given to can't bind its skills or servers (only
 // Claude Code binds skills; Claude Code and Droid bind servers), that
 // Cursor's cursor-agent command reads only a project's .cursor/agents,
-// and which agents magpie can't write one for (an agent in WSL), whose
+// and which agents magpie can't write one for (one in WSL behind a link
+// magpie couldn't follow), whose
 // chip is greyed, says why, and posts nothing. A row's chip posts
 // subagents/agents. Add opens the editor: the prompt's Enter is a new
 // line, not a save; an input method's Enter saves nothing; the skills and
@@ -32,6 +33,7 @@ const path = require("node:path");
 const { test } = require("node:test");
 const { chromium, webkit } = require("playwright");
 const { strings } = require("./strings.cjs");
+const { inEditor } = require("./reader.cjs");
 
 const assets = path.resolve(__dirname, "../assets");
 const HOME = "/Users/chuan";
@@ -39,21 +41,24 @@ const agent = (id, name, more = {}) => ({ id, name, icon: "", skills: `${HOME}/.
 const LONG = "审阅改动过的代码，只报告真正的 bug：逻辑错误、边界条件、并发问题和资源泄漏；不评论代码风格，也不提出与本次改动无关的重构建议。改完代码后使用。";
 const sa = (name, description, prompt, skills, mcp, agents) => ({ name, description, prompt, skills, mcp, agents });
 const WSL = "claude@wsl:Ubuntu";
+// an agent in WSL whose ~/.claude is a link magpie couldn't follow: the one
+// a subagent can't be given to there (subagentSpecOf)
+const UNREACHED = "~/.claude in WSL Ubuntu is a link magpie couldn't follow (readlink -f there failed), so nothing is written through it; check where it points from a shell there";
 const SUB_AGENTS = [
-  { id: "claude", dir: `${HOME}/.claude/agents`, skills: true, mcp: true },
+  { id: "claude", dir: `${HOME}/.claude/agents`, skills: true, mcp: true, model: true },
   { id: "codex", dir: `${HOME}/.codex/agents`, model: true },
   { id: "cursor", dir: `${HOME}/.cursor/agents` },
   { id: "droid", dir: `${HOME}/.factory/droids`, mcp: true },
-  { id: "opencode", dir: `${HOME}/.config/opencode/agents` },
-  { id: WSL, wsl: true, no: "magpie gives no subagents to an agent in WSL yet" },
+  { id: "opencode", dir: `${HOME}/.config/opencode/agents`, model: true },
+  { id: WSL, wsl: true, no: UNREACHED },
 ];
-const MODELS = [{ id: "openai/gpt-6-sol", name: "GPT-6 Sol", note: "OpenAI" }, { id: "group/review", name: "review", group: true }];
+const MODELS = [{ id: "openai/gpt-6-sol", name: "GPT-6 Sol", note: "OpenAI", provider: "openai", providerName: "OpenAI" }, { id: "group/review", name: "review", group: true }];
 const lib = (subagents, held = "") => ({
   dir: `${HOME}/.magpie/library`, backups: `${HOME}/.magpie/backups`, home: HOME,
   agents: [agent("claude", "Claude Code"), agent("codex", "Codex"), agent("cursor", "Cursor"), agent("droid", "Droid"), agent("opencode", "OpenCode"), agent(WSL, "Claude Code (Ubuntu)")],
   instructions: { agents: [] }, servers: [{ name: "github", transport: "stdio", command: "npx", agents: ["claude"] }],
   skills: [{ name: "tdd", agents: ["claude"] }], foundServers: [], projects: [], foundSkills: [], problems: [],
-  hooks: [], hookAgents: [], subagents, subagentAgents: SUB_AGENTS,
+  hooks: [], hookAgents: [{ id: "claude" }], subagents, subagentAgents: SUB_AGENTS,
   subagentModels: MODELS, ...(held ? { codexSubagentModel: held } : {}),
 });
 
@@ -155,6 +160,11 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         };
         const wrapped = async (page, width) => {
           const r = page.locator("#view-library .lib-subagent").first();
+          await page.waitForFunction(() => {
+            const e = document.querySelector("#view-library .lib-subagentdesc");
+            const lineHeight = e && parseFloat(getComputedStyle(e).lineHeight);
+            return Number.isFinite(lineHeight) && lineHeight > 0;
+          });
           const fit = await r.locator(".lib-subagentdesc").evaluate((e) => ({ clipped: e.scrollWidth > e.clientWidth + 1 || e.scrollHeight > e.clientHeight + 1, lines: Math.round(e.getBoundingClientRect().height / parseFloat(getComputedStyle(e).lineHeight)) }));
           assert.equal(fit.clipped, false, `the description is cut off at ${width}`);
           assert(fit.lines >= 2, `the description isn't wrapped at ${width}: ${fit.lines} line`);
@@ -176,12 +186,30 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
 
         const { ctx, page } = await open(420);
         const v = page.locator("#view-library");
+        const subMenu = v.locator(".sub-menu");
+        const subMenuPop = page.locator(".sub-menu-pop");
+        const pickTab = async (name) => {
+          await press(page, subMenu);
+          await subMenuPop.waitFor({ state: "visible" });
+          const item = subMenuPop.locator(".pm-item", { has: page.locator(".pm-name", { hasText: name }) });
+          assert.equal(await item.count(), 1, `the phone tab menu has ${name}`);
+          await press(page, item);
+          await subMenuPop.waitFor({ state: "detached" });
+        };
         const row = (name) => v.locator(".lib-subagent").filter({ has: page.locator(".name", { hasText: new RegExp("^" + name + "$") }) });
         const agentsOf = (name) => state.subagents.find((s) => s.name === name)?.agents;
 
-        // the tab, with its count, between Hooks and RTK
-        const tabs = (await v.locator(".lib-tabs button").allTextContents()).map((x) => x.trim());
-        assert.deepEqual(tabs.slice(4, 11), [w("Hooks"), w("Environment variables"), w("Subagents") + " · 1", w("Slash commands"), w("Rules"), w("Claude plugins"), "RTK"]);
+        // the tab, with its count, between Hooks and RTK: on a phone the
+        // strip is hidden and its menu at the top lists the tabs, so a tab
+        // is picked there by its name, never by its place (#8191)
+        await press(page, subMenu);
+        await subMenuPop.waitFor({ state: "visible" });
+        const phoneTabs = (await subMenuPop.locator(".pm-item .pm-name").allTextContents()).map((x) => x.trim());
+        const hooksAt = phoneTabs.indexOf(w("Hooks"));
+        assert(hooksAt >= 0, `the visible phone menu lists Hooks: ${phoneTabs.join(" | ")}`);
+        assert.deepEqual(phoneTabs.slice(hooksAt, hooksAt + 7), [w("Hooks"), w("Environment variables"), w("Subagents") + " · 1", w("Slash commands"), w("Rules"), w("Claude plugins"), "RTK"]);
+        await page.keyboard.press("Escape");
+        await subMenuPop.waitFor({ state: "detached" });
         // the row: what it is for, and what it binds
         assert.equal((await row("reviewer").locator(".lib-subagentdesc").textContent()).trim(), LONG);
         assert.equal((await row("reviewer").locator(".lib-subagentuses").textContent()).trim(), w("Skills: {names}", { names: "tdd" }) + " · " + w("MCP servers: {names}", { names: "github" }));
@@ -196,7 +224,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         // the agent in WSL: greyed, says why, and a click posts nothing
         const wsl = row("reviewer").locator(`.lib-ag[data-agent="${WSL}"]`);
         assert.equal(await wsl.getAttribute("aria-disabled"), "true");
-        assert.equal(await wsl.getAttribute("title"), w("magpie gives subagents only to agents on this computer, not yet to {agent} in WSL", { agent: "Claude Code (Ubuntu)" }));
+        assert.equal(await wsl.getAttribute("title"), UNREACHED);
         await press(page, wsl);
         await page.waitForTimeout(150);
         assert.deepEqual(posts, [], "a greyed chip posted");
@@ -208,8 +236,8 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         await page.waitForTimeout(200);
         assert.deepEqual(posts.shift(), { what: "subagents/agents", body: { name: "reviewer", agents: ["claude", "codex", "cursor"] } });
         assert.deepEqual(agentsOf("reviewer"), ["claude", "codex", "cursor"]);
-        await press(page, v.locator(".lib-tabs button").nth(5));
-        await press(page, v.locator(".lib-tabs button").nth(6));
+        await pickTab(w("Environment variables"));
+        await pickTab(w("Subagents") + " · 1");
         await v.locator(".lib-subagents-cursor").filter({ hasText: w("The Cursor app has these subagents; its cursor-agent command reads only a project's own .cursor/agents.") }).waitFor();
         await v.locator(".lib-subagents-noskills").filter({ hasText: w("{agents} can't bind skills to a subagent: theirs gets its prompt, and every skill the agent has.", { agents: "Codex, Cursor" }) }).waitFor();
 
@@ -227,6 +255,10 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         assert.equal(await more.evaluate((d) => d.open), false, "Advanced open at first");
         assert.equal((await more.locator("summary").textContent()).trim(), w("Advanced"));
         const edChip = (id) => ed.locator(`.lib-ag[data-agent="${id}"]`);
+        // the sheet's bar lies over whichever control sits at its foot, and
+        // which one that is depends on the language and the engine (#9942):
+        // wheel each one clear first
+        const clickClear = async (l) => { await inEditor(page, l); await l.click(); };
         for (const id of ["claude", "codex", "cursor", "droid", "opencode"]) assert.equal(await edChip(id).getAttribute("aria-pressed"), "true", id);
         assert.equal(await edChip(WSL).getAttribute("aria-pressed"), "false");
         await ed.locator("input").first().fill("test-writer");
@@ -250,25 +282,30 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         const hint = (kind) => ed.locator(".lib-subagenthint-" + kind);
         assert.equal((await hint("skills").textContent()).trim(), w("Not bound for {agents}: theirs uses every skill the agent has", { agents: "Codex, Cursor, Droid, OpenCode" }));
         assert.equal((await hint("mcp").textContent()).trim(), w("Not bound for {agents}: theirs uses every server the agent has", { agents: "Codex, Cursor, OpenCode" }));
-        await edChip("opencode").click();
+        await clickClear(edChip("opencode"));
         assert.equal((await hint("mcp").textContent()).trim(), w("Not bound for {agents}: theirs uses every server the agent has", { agents: "Codex, Cursor" }));
-        // the model from an app menu: the agent's pick at first, then a
-        // routing group, which only Codex is given
+        // the model from the one model picker, the Agents page's (its rail,
+        // its search): the agent's pick at first, then a routing group,
+        // which only Codex is given
         assert.equal((await ed.locator(".lib-subagentmodel").textContent()).trim(), w("Picked by the agent"));
         assert.equal((await hint("model").textContent()).trim(), w("Each agent runs it on the model it picks for a subagent"));
-        await ed.locator(".lib-subagentmodel").click();
-        const mmenu = page.locator(".proto-menu");
-        await mmenu.waitFor();
-        assert.equal((await mmenu.locator(".pm-head").textContent()).trim(), w("Model"));
-        assert.deepEqual((await mmenu.locator(".pm-name").allTextContents()).map((x) => x.trim()), [w("Picked by the agent"), "GPT-6 Sol", "review"]);
-        assert.equal((await mmenu.locator(".pm-item", { hasText: "review" }).locator(".pm-note").textContent()).trim(), w("routing group"));
-        await mmenu.locator(".pm-item", { hasText: "review" }).click();
-        await mmenu.waitFor({ state: "detached" });
+        await clickClear(ed.locator(".lib-subagentmodel"));
+        const mpop = page.locator("#pop.model-picker:not([hidden])");
+        await mpop.waitFor();
+        assert.ok(await mpop.locator("#pickerRail:not([hidden]) .rail-item").count() >= 3, "the picker's rail");
+        assert.ok(await mpop.locator("#q").isVisible(), "the picker's search");
+        assert.equal(await page.locator(".proto-menu").count(), 0, "a menu of the page's own");
+        const mrows = mpop.locator("#list li[data-i]");
+        assert.deepEqual((await mrows.locator(".option-words > .v").allTextContents()).map((x) => x.trim()).sort(), [w("Picked by the agent"), "GPT-6 Sol", "review"].sort());
+        // the group among the routing groups, under their head
+        assert.equal(await mpop.locator("#list li.group", { hasText: w("Routing groups") }).count(), 1);
+        await mrows.filter({ hasText: /^review/ }).click();
+        await mpop.waitFor({ state: "hidden" });
         assert.equal((await ed.locator(".lib-subagentmodel").textContent()).trim(), "review");
         assert.equal((await hint("model").textContent()).trim(), w("Not set for {agents}: theirs runs on the model the agent picks", { agents: "Claude Code, Cursor, Droid" }));
         // the skills from an app menu
         assert.equal((await ed.locator(".lib-subagentskills").textContent()).trim(), w("None"));
-        await ed.locator(".lib-subagentskills").click();
+        await clickClear(ed.locator(".lib-subagentskills"));
         const menu = page.locator(".proto-menu");
         await menu.waitFor();
         assert.equal((await menu.locator(".pm-head").textContent()).trim(), w("Skills"));
@@ -306,7 +343,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         assert.equal((await file.locator(".lib-path").textContent()).trim(), "~/.magpie/library/subagents/reviewer.md");
         await ed.getByText(w("Edit it in any editor or agent: magpie takes the change in and gives it to the agents"), { exact: true }).waitFor();
         assert.equal((await ed.locator(".lib-subagentfile-err").textContent()).trim(), BAD);
-        await file.locator(".lib-path").click();
+        await clickClear(file.locator(".lib-path"));
         for (let i = 0; !reveals.length && i < 100; i++) await new Promise((r) => setTimeout(r, 50));
         assert.deepEqual(reveals, [FILE]);
         assert.equal(await file.locator("button.copy").count(), 1);

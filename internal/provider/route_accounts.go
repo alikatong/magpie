@@ -27,8 +27,11 @@ type AccountOn struct {
 // it for the others on (#263), then the others on; kept signed in to an
 // account of the user's choosing, the one signed in to stands at its own
 // place in the order, not first (#524).
-func (p Provider) AccountsOn() []AccountOn {
-	also := p.AlsoOn()
+func (p Provider) AccountsOn() []AccountOn { return p.accountsOrdered(p.AlsoOn()) }
+
+// accountsOrdered is AccountsOn with p's other accounts on, also, read
+// already.
+func (p Provider) accountsOrdered(also []Provider) []AccountOn {
 	var all []AccountOn
 	if len(also) == 0 || !p.OwnPaused() {
 		all = append(all, AccountOn{Provider: p, Own: true})
@@ -81,7 +84,12 @@ func (p Provider) AccountsFor(model string, held func(AccountOn) bool) (out, lef
 	own := p.OwnModelID(model)
 	var lacking []AccountOn
 	for _, a := range all {
-		if a.Account.Lists(own) {
+		// a model the vendor refused the account lately as one its plan
+		// doesn't serve (Copilot's model_not_supported, copilotRefused)
+		// is not its, whatever its list says: it is asked only after
+		// those that list it, as one whose list lacks it (#9749)
+		// one the user added the model to has it, whatever its list says
+		if p.accountAdds(a.Account.User, model) || a.Account.Lists(own) && !a.Account.refused(own) {
 			out = append(out, a)
 		} else {
 			lacking = append(lacking, a)
@@ -95,7 +103,7 @@ func (p Provider) AccountsFor(model string, held func(AccountOn) bool) (out, lef
 	listing := slices.Clone(out)
 	lags := map[int]bool{}
 	for _, a := range lacking {
-		if a.Account.listLags(own, listing) {
+		if !a.Account.refused(own) && a.Account.listLags(own, listing) {
 			lags[a.Rank] = true
 		} else {
 			left = append(left, a)
@@ -167,4 +175,12 @@ func (p Provider) KeysFor(model string, held func(KeyOn) bool) (out, unlisted, b
 		out = planless
 	}
 	return out, unlisted, barred, noURL
+}
+
+// refused says the vendor refused the account model lately as one its
+// plan doesn't serve (Account.unusable: a Copilot account's
+// model_not_supported): neither its list nor a list older than the model
+// makes it the model's then.
+func (a *Account) refused(model string) bool {
+	return a != nil && a.unusable != nil && a.unusable(model)
 }

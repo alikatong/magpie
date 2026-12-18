@@ -51,6 +51,7 @@ import (
 	"github.com/yetone/magpie/internal/edit"
 	"github.com/yetone/magpie/internal/gateway"
 	"github.com/yetone/magpie/internal/proc"
+	"github.com/yetone/magpie/internal/sessions"
 	"github.com/yetone/magpie/internal/update"
 )
 
@@ -59,11 +60,9 @@ func dimFile() string { return filepath.Join(appdir.Config(), "dim.json") }
 
 // dimDir is Dim alpha's folder: $DIMCODE_HOME as given, else
 // ~/.dimcode-alpha (dim-cli's default_home; ~/.dimcode is the older dimcode).
+// Sessions reads Dim's sessions from the same folder (sessions.DimDirIn).
 func dimDir(at place) string {
-	if d := strings.TrimSpace(at.getenv("DIMCODE_HOME")); d != "" {
-		return d
-	}
-	return at.join(".dimcode-alpha")
+	return sessions.DimDirIn(at.getenv("DIMCODE_HOME"), at.join)
 }
 
 // dimContext and dimOutput are the limits Dim is given for a model the
@@ -451,7 +450,10 @@ func dimUnwire(dir, file string) error {
 	}
 	defer c.close()
 	if was := rec.Selection; rec.Picked != "" && was != nil && (was.Provider != magpieID || was.Model != rec.Picked) {
-		if cur, err := c.selection(); err == nil && cur != nil && cur.Provider == magpieID && cur.Model == rec.Picked {
+		// another of magpie's models picked in Dim since is magpie's too
+		// while the provider is magpie's to turn off (Wrote): left on it,
+		// Dim would be on a provider that is off (plugins#2091's sibling)
+		if cur, err := c.selection(); err == nil && cur != nil && cur.Provider == magpieID && (cur.Model == rec.Picked || rec.Wrote) {
 			c.pick(was.Provider, was.Model, cur) // a model since gone stays unpicked
 		}
 	}

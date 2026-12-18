@@ -30,24 +30,46 @@ const groupUsage = `usage:
                                           context (how long a request agents are told it takes: 272k; smallest
                                           is its smallest model's; empty is its largest model's),
                                           compact (where Codex and Claude Code compact a conversation on it: 200k;
-                                          empty leaves it to its models' and Long conversations), levels (the reasoning levels agents are offered:
+                                          empty leaves it to its models' and Long conversations),
+                                          output (the reply limit agents are told for it: 64k; empty is its models'),
+                                          levels (the reasoning levels agents are offered:
                                           levels=none,low,medium,high,xhigh,max; empty is those every model has —
                                           a model without the one asked is sent its nearest),
                                           family (a tag: magpie visible shows agents families, not each group),
                                           id (what agents pick it as: id=gpt-6-astra drops auto-; the groups
-                                          it is in follow; an agent set to the old id needs setting again),
+                                          it is in follow; agents magpie set on it move to the new id;
+                                          hand-written or model-list selections may need setting again,
+                                          and a running client may need a restart),
                                           effort=auto (the classifier picks each turn's reasoning; needs classifier=),
                                           effort=agent (the agent's again), classifier=<provider/model>|group/<id>
                                           (or several, a,b: b asked when a can't answer),
                                           intent-sure=<0…1> (how sure the classifier must be of an intent for it
                                           to count; 0 takes its likeliest however unsure, "none of these" never
                                           counting; empty is the 0.4 groups have always asked),
+                                          classify-prompt="<text>" (your own instructions to the classifier on
+                                          telling the intents apart, in place of magpie's; it still answers with
+                                          the intent's number; empty keeps magpie's),
+                                          classify-image=yes (the classifier, when it takes images, is shown the
+                                          first image of the message made small, 384 px, sent to its provider;
+                                          classify-image=no, the default, tells it how many there are),
+                                          wait-full=yes (a member whose requests at once are all out keeps the
+                                          request waiting for it, within its queue size and wait, rather than
+                                          the next member taking it; wait-full=no, the default, moves it on),
                                           pick=<model> (routing=manual, every request to that one of its models),
+                                          review=<model> (the member that checks the others' final answers before
+                                          the agent has them, and answers again one it finds wrong; those answers
+                                          don't stream; none turns it off),
                                           fast=<m1>[,m2…] (the models sent in their vendor's fast mode; empty for none),
                                           ultra=<m1>[,m2…] (those of them sent in the faster Ultrafast mode of a ChatGPT
                                           account that offers it, priority otherwise; each is made fast too; empty for none),
+                                          speed=fast|ultrafast|standard (the group's own: every model with a fast mode
+                                          and none of its own above is sent at it; standard, the default, leaves it to the agent),
+                                          standard=<m1>[,m2…] (the models left at the agent's own speed whatever speed= says),
                                           weight=<m1>=<n>[,m2=<n>…] (each model's share under routing=weight,
                                           1 to 1000; a model not named keeps its own, 1 by default; empty for all 1),
+                                          cap=<m1>=<n>[,m2=<n>…] (how many of the group's requests a model may have
+                                          in flight at once, 1 to 1000: one full is passed for the next model in order
+                                          with room, all full wait; 0 takes one's off, empty every one's),
                                           listed=no (its models leave the lists agents see, offered through the
                                           group alone; listed=yes lists them too again)
   magpie group pick <id> <model>          route the group manually, every request to that one of its models
@@ -61,14 +83,29 @@ const groupUsage = `usage:
                                           reasoning or when the cheap ones fail), steady (the strongest model of
                                           each of up to three providers, each behind the other). A name or id in
                                           use is numbered, never replaced
+  magpie group share <id> [--title <t>] [--about <text>] [--by <name>] [--unlisted]
+                                          share a group at a usemagpie.ai/g/… link: listed on usemagpie.ai/groups,
+                                          or --unlisted, opened only by its link. Its models, routing and rules
+                                          go; no key, account or folder, and a provider you added yourself is
+                                          named custom. Again, it updates the link; --stop takes it down;
+                                          --text prints it as text to paste instead, sending nothing. A group
+                                          removed leaves its link up: share <link> --stop takes it down
+  magpie group import <link|text|-> [--over <id>]
+                                          add a group shared at a usemagpie.ai/g/… link (or as text): each model
+                                          you don't have goes to the same model from a provider you have, or is
+                                          left out; --over <id> replaces that group (the author's newer version)
   magpie group rm <id>…                   remove groups (one magpie found is hidden instead)
-  magpie group restore <id>               bring back a group magpie found that you removed
+  magpie group restore <id>               bring back a group magpie found that you removed, or give one you
+                                          changed back to magpie (your version stays in its history)
   magpie group auto [on|off]              whether magpie finds groups on its own (on by default); off, none is
                                           listed or served — yours, and found ones you changed, stay — and an
                                           agent set to one is moved to its model from one provider; on brings
                                           them back
   magpie group auto skip <provider>…      keep providers out of the groups magpie finds (groups you made or
                                           changed keep them); skip none lets every one back in
+  magpie group auto one [on|off]          a model one provider alone serves is a found group too (off by
+                                          default), so auto/<model> is there before a second provider lists it
+                                          and stays when one goes; groups you made or changed stay as they are
   magpie group rule add|rm|mv <id> …      rules: which model a turn goes to first, by its length, an image,
                                           the reasoning asked for or the agent (magpie group rule help)
 
@@ -107,6 +144,8 @@ const groupUsage = `usage:
            order   the first model until it can't answer, then the next
            drain   one account or key until it is used up, then the next, and stays there: an
                    earlier one that renews meanwhile doesn't take the requests back
+           pace-drain  picks as pace does, the one with the most left per hour until it renews, then
+                   stays on it until it is used up, and picks again
            rotate  each message you send goes to the next member's account or key, its tool calls
                    staying with it; with stays=session a whole conversation stays on one
            usage   the account or key with the most of its allowance left first
@@ -146,6 +185,7 @@ const groupUsage = `usage:
        magpie group set deepseek-anywhere routing=cheap  # the provider it costs least on now first (DeepSeek's off-peak hours)
        magpie group set free-pool routing=drain          # one account until it is used up, then the next, never back
        magpie group set checkins routing=expiring        # free quota first, the soonest to expire first; paid only when none is left
+       magpie group set checkins routing=free-cheap      # free quota first, the soonest to expire first; then the cheapest paid
        magpie group set mixed routing=fit                # the smallest context window that holds the request first; the big ones kept for long requests
        magpie group pick opus-anywhere copilot/claude-opus-5.5
        magpie claude group/opus-anywhere`
@@ -166,7 +206,9 @@ var routingNames = []struct {
 	{provider.Fastest, "fast", []string{"fastest", "speed", "speed-first"}},
 	{provider.Cheapest, "cheap", []string{"cheapest", "cheapest-first", "price", "cost"}},
 	{provider.Drain, "drain", []string{"until-used-up", "use-up", "sticky"}},
+	{provider.PaceDrain, "pace-drain", []string{"pace-then-drain", "expiry-one-by-one"}},
 	{provider.FreeExpiring, "expiring", []string{"free-expiring", "free-expiry", "free-soonest", "soonest-free"}},
+	{provider.FreeCheapest, "free-cheap", []string{"free-cheapest", "free-then-cheapest", "free-then-cheap"}},
 	{provider.SmallFirst, "fit", []string{"small-first", "smallest-first", "small-context-first", "context"}},
 	{provider.Manual, "manual", []string{"pick", "picked", "pinned"}},
 }
@@ -410,6 +452,15 @@ func editDistance(a, b string) int {
 	return prev[len(b)]
 }
 
+// meantWords points a pattern that matches nothing to the one its writer
+// most likely meant (provider.PatternMeant), when there is one.
+func meantWords(meant string) string {
+	if meant == "" {
+		return ""
+	}
+	return "; " + meant + " matches"
+}
+
 // applyGroupPairs sets a group's fields from k=v pairs. id is taken only
 // where allowID (a new group's).
 func applyGroupPairs(g *provider.Group, pairs []string, resolve func(string) (string, error), allowID bool) error {
@@ -425,7 +476,15 @@ func applyGroupPairs(g *provider.Group, pairs []string, resolve func(string) (st
 				if err != nil {
 					return nil, err
 				}
-				patterns = append(patterns, ps...)
+				for _, p := range ps {
+					// one that matches nothing as typed is kept as meant,
+					// as the group editor adds it (PatternMeant)
+					if alt, ms := provider.PatternMeant(p); alt != "" {
+						fmt.Printf("%s matches no provider/model id; kept as %s (%d models)\n", p, alt, len(ms))
+						p = alt
+					}
+					patterns = append(patterns, p)
+				}
 				continue
 			}
 			id, err := resolve(m)
@@ -534,6 +593,15 @@ func applyGroupPairs(g *provider.Group, pairs []string, resolve func(string) (st
 			default:
 				g.Compact, err = parseTokens(v)
 			}
+		case "output", "max-output":
+			// the reply limit agents are told for the group; empty or 0
+			// is its members' again
+			switch strings.ToLower(strings.TrimSpace(v)) {
+			case "", "default", "members":
+				g.Output = 0
+			default:
+				g.Output, err = parseTokens(v)
+			}
 		case "levels", "level":
 			// the reasoning levels agents are offered; empty is those every
 			// member has again
@@ -582,6 +650,32 @@ func applyGroupPairs(g *provider.Group, pairs []string, resolve func(string) (st
 				break
 			}
 			g.IntentSure = &sure
+		case "classify-prompt", "classifyprompt", "classifier-prompt":
+			// the user's own instructions to the classifier, in place of
+			// magpie's (sloceanxc on X); empty keeps magpie's
+			g.ClassifyPrompt = strings.TrimSpace(v)
+		case "classify-image", "classifyimage", "classifier-image":
+			// the first image of a turn's message shown to the classifier,
+			// made small, when it takes images; no tells it the count
+			switch strings.ToLower(strings.TrimSpace(v)) {
+			case "yes", "on", "true":
+				g.ClassifyImage = true
+			case "no", "off", "false", "":
+				g.ClassifyImage = false
+			default:
+				err = fmt.Errorf("classify-image=yes (the classifier shown the message's first image, made small, when it takes images) or classify-image=no, not %q", v)
+			}
+		case "wait-full", "waitfull":
+			// a member only at its requests at once keeps the request
+			// waiting for it, within its queue (Goodwu on Discord)
+			switch strings.ToLower(strings.TrimSpace(v)) {
+			case "yes", "on", "true":
+				g.WaitFull = true
+			case "no", "off", "false", "":
+				g.WaitFull = false
+			default:
+				err = fmt.Errorf("wait-full=yes (a request waits for a member whose requests at once are all out, within its queue) or wait-full=no, not %q", v)
+			}
 		case "fast":
 			// the members sent in their vendor's fast mode, as they are in
 			// the group
@@ -605,6 +699,21 @@ func applyGroupPairs(g *provider.Group, pairs []string, resolve func(string) (st
 					return perr
 				}
 				g.SetMemberTier(id, "ultrafast")
+			}
+		case "speed":
+			// the group's own: each member with a fast mode and no speed
+			// of its own sent at it (connor_yang on Discord)
+			g.Speed, err = provider.CleanSpeed(v)
+		case "standard":
+			// the members sent as the agent asks whatever speed= says
+			g.Standard = nil
+			for _, m := range splitIDs(v, inGroup(g.Members)) {
+				m, _ = provider.MemberFast(m)
+				id, perr := pickMember(g.Members, m)
+				if perr != nil {
+					return perr
+				}
+				g.SetMemberTier(id, provider.SpeedStandard)
 			}
 		case "weight", "weights":
 			// each member's share when the group routes by weight (#1910):
@@ -631,13 +740,48 @@ func applyGroupPairs(g *provider.Group, pairs []string, resolve func(string) (st
 				}
 				g.SetMemberWeight(id, n)
 			}
+		case "cap", "caps":
+			// how many of the group's requests each member may have in
+			// flight at once (sloceanxc on X): those named, the rest kept;
+			// 0 takes one's off, empty every one's
+			if strings.TrimSpace(v) == "" {
+				g.Caps = nil
+			}
+			for _, mc := range splitIDs(v, func(mc string) bool {
+				at := strings.LastIndex(mc, "=")
+				return at > 0 && inGroup(g.Members)(mc[:at])
+			}) {
+				at := strings.LastIndex(mc, "=")
+				if at < 0 {
+					return fmt.Errorf("cap=<model>=<n>, as cap=%s=2, not %q", mc, mc)
+				}
+				n, aerr := strconv.Atoi(strings.TrimSpace(mc[at+1:]))
+				if aerr != nil || n < 0 || n > provider.MaxMemberCap {
+					return fmt.Errorf("%s: a model's requests at once are 1 to %d, or 0 for no cap", mc, provider.MaxMemberCap)
+				}
+				m, _ := provider.MemberFast(mc[:at])
+				id, perr := pickMember(g.Members, m)
+				if perr != nil {
+					return perr
+				}
+				g.SetMemberCap(id, n)
+			}
 		case "pick", "use":
 			// the one member a manual group sends to (#317): routing is
 			// manual then
 			g.Pick, err = pickMember(g.Members, v)
 			g.Routing = provider.Manual
+		case "review":
+			// the member that reviews the others' final answers; none or
+			// empty turns it off
+			switch strings.ToLower(strings.TrimSpace(v)) {
+			case "", "none", "off":
+				g.Review = ""
+			default:
+				g.Review, err = pickMember(g.Members, v)
+			}
 		default:
-			return fmt.Errorf("unknown field %q (fields: name, note, models, models+, models-, routing, pick, stays, context, levels, family, effort, classifier, intent-sure, fast, weight, listed; magpie group help)", k)
+			return fmt.Errorf("unknown field %q (fields: name, note, models, models+, models-, routing, pick, review, stays, context, levels, family, effort, classifier, intent-sure, classify-prompt, classify-image, wait-full, fast, ultra, speed, standard, weight, cap, listed; magpie group help)", k)
 		}
 		if err != nil {
 			return err
@@ -725,6 +869,9 @@ func groupCmd(args []string) error {
 		if len(rest) == 0 || strings.Contains(rest[0], "=") {
 			return fmt.Errorf("magpie group add <name> models=<m1>[,m2…] [routing=…] [stays=…]\n\n%s", groupUsage)
 		}
+		if err := notFlag(rest[0], "a name"); err != nil {
+			return err
+		}
 		verb := "added"
 		if slices.ContainsFunc(provider.Groups(), func(o provider.Group) bool {
 			return !o.Hidden && strings.EqualFold(o.Name, strings.TrimSpace(rest[0])) && !slices.ContainsFunc(rest[1:], func(kv string) bool { return strings.HasPrefix(kv, "id=") })
@@ -781,6 +928,11 @@ func groupCmd(args []string) error {
 		if len(rest) < 1 {
 			return fmt.Errorf("magpie group copy <id> [name]")
 		}
+		for _, w := range rest[1:] {
+			if err := notFlag(w, "a name"); err != nil {
+				return err
+			}
+		}
 		src, err := findGroup(rest[0])
 		if err != nil {
 			return err
@@ -796,6 +948,10 @@ func groupCmd(args []string) error {
 		return showGroup(g)
 	case "template", "templates", "tpl":
 		return templateCmd(rest)
+	case "share", "publish":
+		return groupShareCmd(rest)
+	case "import":
+		return groupImportCmd(rest)
 	case "rule", "rules":
 		return ruleCmd(rest)
 	case "show":
@@ -959,7 +1115,15 @@ func restoreGroup(ref string) (provider.Group, error) {
 		return g, err
 	}
 	if !g.Hidden {
-		return g, fmt.Errorf("%s isn't removed", g.ID)
+		if strings.HasPrefix(g.ID, "auto-") && !g.Auto {
+			// a found group the user changed: magpie's again, the one it
+			// finds now (their version stays in its history)
+			if err := provider.RefindGroup(g.ID); err != nil {
+				return g, err
+			}
+			return findGroup(g.ID)
+		}
+		return g, fmt.Errorf("%s isn't removed or changed", g.ID)
 	}
 	if err := provider.ShowGroup(g.ID); err != nil {
 		return g, err
@@ -1047,7 +1211,10 @@ func catalogByID() map[string]provider.Entry {
 // servedEntry is the served model a member names: one saved in another
 // case than its provider lists the model by is that model, as the gateway
 // takes it (provider's listedSpelling; @CHENGJIAHEGOXIS on X:
-// deepseek-agents/DeepSeek-V4-Pro read "not served").
+// deepseek-agents/DeepSeek-V4-Pro read "not served"). A member its
+// provider serves without listing (codex/codex-auto-review, or a model
+// typed for a provider with no picks and no fetched list) falls back to
+// provider.ResolveRoute, as the gateway and Routing page do (#10276).
 func servedEntry(names map[string]provider.Entry, model string) (provider.Entry, bool) {
 	if e, ok := names[model]; ok {
 		return e, true
@@ -1059,8 +1226,14 @@ func servedEntry(names map[string]provider.Entry, model string) (provider.Entry,
 			found = id
 		}
 	}
-	e, ok := names[found]
-	return e, ok && found != ""
+	if found != "" {
+		e, ok := names[found]
+		return e, ok
+	}
+	if p, m, ok := provider.ResolveRoute(model); ok {
+		return provider.Entry{ID: p.ID + "/" + m, Provider: &p, Model: m, Name: m}, true
+	}
+	return provider.Entry{}, false
 }
 
 // groups: `magpie groups`
@@ -1077,6 +1250,9 @@ func autoGroupsCmd(args []string) error {
 		if skip := provider.AutoGroupSkip(); len(skip) > 0 {
 			fmt.Println("left out:", strings.Join(skip, ", "), muted.Render("· magpie group auto skip none lets them back in"))
 		}
+		if provider.AutoGroupsOfOneOn() {
+			fmt.Println("groups of one provider are", green.Render("on"), muted.Render("· magpie group auto one off"))
+		}
 		return nil
 	}
 	var on bool
@@ -1086,8 +1262,10 @@ func autoGroupsCmd(args []string) error {
 	case "off", "false", "no", "0":
 	case "skip":
 		return autoGroupSkipCmd(args[1:])
+	case "one":
+		return autoGroupsOfOneCmd(args[1:])
 	default:
-		return fmt.Errorf("magpie group auto [on|off|skip <provider>…|skip none]")
+		return fmt.Errorf("magpie group auto [on|off|skip <provider>…|skip none|one on|off]")
 	}
 	if len(args) > 1 {
 		return fmt.Errorf("magpie group auto [on|off]")
@@ -1146,6 +1324,46 @@ func autoGroupSkipCmd(args []string) error {
 	return nil
 }
 
+// autoGroupsOfOneCmd says whether a model one provider alone serves is a
+// found group too, or turns that on or off (provider.SetAutoGroupsOfOne;
+// realLemonawa on X): off, an agent set to a group of one is moved to its
+// model (agent.Reseat), as the Routing groups page's switch does.
+func autoGroupsOfOneCmd(args []string) error {
+	if len(args) == 0 {
+		if provider.AutoGroupsOfOneOn() {
+			fmt.Println("groups of one provider are", green.Render("on"), muted.Render("· a model one provider serves is a found group too (auto-<model>); magpie group auto one off"))
+		} else {
+			fmt.Println("groups of one provider are", amber.Render("off"), muted.Render("· a found group is a model two or more providers serve; magpie group auto one on"))
+		}
+		return nil
+	}
+	var on bool
+	switch strings.ToLower(args[0]) {
+	case "on", "true", "yes", "1":
+		on = true
+	case "off", "false", "no", "0":
+	default:
+		return fmt.Errorf("magpie group auto one [on|off]")
+	}
+	if len(args) > 1 {
+		return fmt.Errorf("magpie group auto one [on|off]")
+	}
+	moved, err := agent.Reseat(func() error { return provider.SetAutoGroupsOfOne(on) })
+	if err != nil {
+		return err
+	}
+	defer printMoved(moved)
+	if on {
+		fmt.Println(green.Render("✓"), "groups of one provider are on", muted.Render("· a model one provider serves is a found group too"))
+		if !provider.AutoGroupsOn() {
+			fmt.Println(" ", muted.Render("found groups are off, so none is listed yet · magpie group auto on"))
+		}
+	} else {
+		fmt.Println(green.Render("✓"), "groups of one provider are off", muted.Render("· a request for one goes to its model"))
+	}
+	return nil
+}
+
 func groups() error {
 	all := provider.Groups()
 	var shown, hidden []provider.Group
@@ -1197,7 +1415,8 @@ func groups() error {
 			model, _ := provider.MemberEffort(id)
 			_, served := servedEntry(names, model)
 			picked := g.Routing == provider.Manual && id == g.Picked()
-			if served && (picked || g.Routing != provider.Manual) {
+			// one switched off in the group is asked no more (#8881)
+			if served && (picked || g.Routing != provider.Manual && !g.IsOff(id)) {
 				ready = true
 			}
 			shown := typedMember(g, id)
@@ -1214,7 +1433,7 @@ func groups() error {
 		}
 		for _, h := range provider.PatternHits(g) {
 			if h.Models == 0 {
-				ms = append(ms, amber.Render(h.Pattern+" (matches nothing)"))
+				ms = append(ms, amber.Render(h.Pattern+" (matches nothing"+meantWords(h.Meant)+")"))
 			} else {
 				ms = append(ms, muted.Render(fmt.Sprintf("%s (%d)", h.Pattern, h.Models)))
 			}
@@ -1273,6 +1492,12 @@ func showGroup(g provider.Group) error {
 		kv("routing", routingName(g.Routing))
 	}
 	kv("stays", staysName(g.Affinity))
+	if g.Speed != "" {
+		kv("speed", strings.Replace(g.Speed, provider.SpeedFast, "fast", 1)+muted.Render("  each model with a fast mode and no speed of its own; speed=standard leaves it to the agent"))
+	}
+	if g.Review != "" {
+		kv("review", g.Review+muted.Render("  checks the others' final answers; review=none turns it off"))
+	}
 	if g.Unlists {
 		kv("listed", "no"+muted.Render("  its models are offered through the group alone; listed=yes lists them too"))
 	}
@@ -1291,9 +1516,14 @@ func showGroup(g provider.Group) error {
 				l += " · ultrafast"
 			} else if g.IsFast(id) {
 				l += " · fast"
+			} else if g.Speed != "" && slices.Contains(g.Standard, id) {
+				l += " · standard"
 			}
 			if g.Routing == provider.Weighted {
 				l += fmt.Sprintf(" · weight %d", g.MemberWeight(id))
+			}
+			if n := g.MemberCap(id); n > 0 {
+				l += fmt.Sprintf(" · %d at once", n)
 			}
 			if slices.Contains(g.Matched, id) {
 				l += " · by pattern"
@@ -1315,7 +1545,7 @@ func showGroup(g provider.Group) error {
 		}
 		switch h.Models {
 		case 0:
-			kv(k, h.Pattern+amber.Render("  matches nothing now"))
+			kv(k, h.Pattern+amber.Render("  matches nothing now"+meantWords(h.Meant)))
 		case 1:
 			kv(k, h.Pattern+muted.Render("  1 model"))
 		default:
@@ -1348,6 +1578,15 @@ func showGroup(g provider.Group) error {
 	}
 	if g.IntentSure != nil {
 		kv("intent-sure", fmt.Sprintf("%g", *g.IntentSure)+muted.Render("  how sure the classifier must be of an intent for it to count; 0 takes its likeliest"))
+	}
+	if g.ClassifyPrompt != "" {
+		kv("classify-prompt", g.ClassifyPrompt+muted.Render("  the classifier's instructions, in place of magpie's"))
+	}
+	if g.ClassifyImage {
+		kv("classify-image", "yes"+muted.Render("  the classifier, when it takes images, is shown the message's first image, made small"))
+	}
+	if g.WaitFull && g.Routing != provider.Manual {
+		kv("wait-full", "yes"+muted.Render("  a member whose requests at once are all out keeps the request waiting for it"))
 	}
 	if u := groupUses()[g.ID]; len(u) > 0 {
 		kv("used by", green.Render(strings.Join(u, ", ")))

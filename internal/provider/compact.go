@@ -254,6 +254,10 @@ func SetAgentCompact(agent string, c *settings.AgentCompact) error {
 		if n.At == settings.WorkingWindow {
 			n.At = 0
 		}
+		// Default window is a whole window, the one each list gives
+		if n.Default {
+			n.Full = true
+		}
 		if had && cur == n {
 			return nil
 		}
@@ -262,6 +266,39 @@ func SetAgentCompact(agent string, c *settings.AgentCompact) error {
 			s.AgentCompacts = map[string]settings.AgentCompact{}
 		}
 		s.AgentCompacts[agent] = n
+	}
+	if err := settings.Save(s); err != nil {
+		return err
+	}
+	catalog.Touched()
+	return nil
+}
+
+// SetAgentCompactPct has an agent of settings.CompactPctAgents compact at
+// pct percent of its window (settings.AgentCompactPcts); 0 takes it away,
+// and the agent compacts where it does by default again.
+func SetAgentCompactPct(agent string, pct int) error {
+	if !slices.Contains(settings.CompactPctAgents, agent) {
+		return errorf("%q takes no percent of its window to compact at", agent)
+	}
+	if pct < 0 || pct > 100 {
+		return errorf("a compaction threshold is a percent from 1 to 100, not %d", pct)
+	}
+	s := settings.Load()
+	if s.AgentCompactPcts[agent] == pct {
+		return nil
+	}
+	s.AgentCompactPcts = maps.Clone(s.AgentCompactPcts)
+	if pct == 0 {
+		delete(s.AgentCompactPcts, agent)
+	} else {
+		if s.AgentCompactPcts == nil {
+			s.AgentCompactPcts = map[string]int{}
+		}
+		s.AgentCompactPcts[agent] = pct
+	}
+	if len(s.AgentCompactPcts) == 0 {
+		s.AgentCompactPcts = nil
 	}
 	if err := settings.Save(s); err != nil {
 		return err
@@ -281,10 +318,10 @@ func SetCompactAt(n int) error {
 	if n == settings.WorkingWindow {
 		n = 0
 	}
-	if s.CompactAt == n && !s.FullContext {
+	if s.CompactAt == n && !s.FullContext && !s.DefaultWindow {
 		return nil
 	}
-	s.CompactAt, s.FullContext = n, false
+	s.CompactAt, s.FullContext, s.DefaultWindow = n, false, false
 	if err := settings.Save(s); err != nil {
 		return err
 	}

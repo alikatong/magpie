@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -18,7 +20,7 @@ func TestArtifactsAPI(t *testing.T) {
 	dir := t.TempDir()
 	was := artifact.Dir
 	artifact.Dir = func() string { return dir }
-	t.Cleanup(func() { artifact.Dir = was })
+	t.Cleanup(func() { artifact.CloseDBs(); artifact.Dir = was })
 	a, err := artifact.PublishPage(artifact.Publish{Page: []byte("<title>Report</title>one"), Agent: "codex"})
 	if err != nil {
 		t.Fatal(err)
@@ -83,6 +85,52 @@ func TestArtifactsAPI(t *testing.T) {
 	}
 }
 
+// The tray panel's few (?recent=N): only the N newest, in the page's
+// order, with no agents' names when there are none; a count past the
+// most is held to it, and one that isn't a count lists them all.
+func TestArtifactsRecent(t *testing.T) {
+	dir := t.TempDir()
+	was := artifact.Dir
+	artifact.Dir = func() string { return dir }
+	t.Cleanup(func() { artifact.CloseDBs(); artifact.Dir = was })
+	srv := webPageHandler(t, webHost{func() {}}, nil)
+	get := func(q string) (ids []string, agents bool) {
+		rw := httptest.NewRecorder()
+		srv.ServeHTTP(rw, httptest.NewRequest("GET", "/api/artifacts"+q, nil))
+		var out struct{ Artifacts []artifactJSON }
+		var keys map[string]json.RawMessage
+		if rw.Code != http.StatusOK || json.Unmarshal(rw.Body.Bytes(), &out) != nil || json.Unmarshal(rw.Body.Bytes(), &keys) != nil {
+			t.Fatalf("/api/artifacts%s: %d %s", q, rw.Code, rw.Body)
+		}
+		for _, a := range out.Artifacts {
+			ids = append(ids, a.ID)
+		}
+		_, agents = keys["agents"]
+		return ids, agents
+	}
+	if ids, agents := get("?recent=5"); len(ids) != 0 || agents {
+		t.Fatalf("none yet: %v, agents %v", ids, agents)
+	}
+	if _, agents := get(""); !agents {
+		t.Fatal("the page's empty list lost its agents")
+	}
+	n := recentMax + 3
+	for i := range n {
+		if _, err := artifact.PublishPage(artifact.Publish{Page: []byte("<title>Page " + strconv.Itoa(i) + "</title>x")}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	all, _ := get("")
+	if len(all) != n {
+		t.Fatalf("listed %d of %d", len(all), n)
+	}
+	for q, k := range map[string]int{"?recent=5": 5, "?recent=1": 1, "?recent=999": recentMax, "?recent=-2": n, "?recent=x": n} {
+		if ids, _ := get(q); !slices.Equal(ids, all[:k]) {
+			t.Errorf("%s: %v, want the newest %d %v", q, ids, k, all[:k])
+		}
+	}
+}
+
 // Share puts an artifact on usemagpie.ai and answers its link, which the
 // list then shows; Stop sharing takes the link down and keeps the
 // artifact.
@@ -90,18 +138,27 @@ func TestArtifactsShareAPI(t *testing.T) {
 	dir := t.TempDir()
 	was := artifact.Dir
 	artifact.Dir = func() string { return dir }
-	t.Cleanup(func() { artifact.Dir = was })
+	t.Cleanup(func() { artifact.CloseDBs(); artifact.Dir = was })
 	var mu sync.Mutex
 	live := false
 	site := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
 		defer mu.Unlock()
-		switch r.Method {
-		case http.MethodPost:
+		switch {
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/owner"):
+			if r.Header.Get("Authorization") != "Bearer tok" {
+				http.Error(w, "wrong token", http.StatusForbidden)
+				return
+			}
+			w.Write([]byte(`{"code":"c0de","url":"https://usemagpie.ai/a/abcdefghijklmnop#owner=c0de"}`))
+		case r.Method == http.MethodPost:
 			live = true
 			w.WriteHeader(http.StatusCreated)
 			w.Write([]byte(`{"id":"abcdefghijklmnop","url":"https://usemagpie.ai/a/abcdefghijklmnop","token":"tok","version":1}`))
-		case http.MethodDelete:
+		case r.Method == http.MethodGet:
+			// its assets (none)
+			w.Write([]byte(`{"blobs":[]}`))
+		case r.Method == http.MethodDelete:
 			live = false
 			w.Write([]byte(`{"deleted":true}`))
 		}
@@ -137,6 +194,11 @@ func TestArtifactsShareAPI(t *testing.T) {
 	}
 	if r := listed(); r.Shared != got.URL || r.SharedVersion != 1 {
 		t.Fatalf("listed %+v", r)
+	}
+	// the owner opens it with a one-time code
+	rw = post("/api/artifacts/owner-link", a.ID)
+	if rw.Code != http.StatusOK || json.Unmarshal(rw.Body.Bytes(), &got) != nil || got.URL != "https://usemagpie.ai/a/abcdefghijklmnop#owner=c0de" {
+		t.Fatalf("owner-link: %d %s", rw.Code, rw.Body)
 	}
 	if rw := post("/api/artifacts/unshare", a.ID); rw.Code != http.StatusOK {
 		t.Fatalf("unshare: %d %s", rw.Code, rw.Body)

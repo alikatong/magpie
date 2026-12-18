@@ -273,8 +273,10 @@ func prevVendorKeeps(p provider.Provider) bool {
 // names the response it was sent after (prevEchoed), as OpenAI's does;
 // one that doesn't, or turns the field away (prevRefused), is sent each
 // turn whole for prevDeltaLapse.
+// Mistral's is none: its responses are not stored, as its docs say
+// (provider.MistralResponses), so its turns are sent whole from the first.
 func prevRelay(p provider.Provider) bool {
-	return p.Account == nil && p.PluginProvider() == "" && !p.IsRemoteMagpie() && !prevVendorKeeps(p)
+	return p.Account == nil && p.PluginProvider() == "" && !p.IsRemoteMagpie() && !prevVendorKeeps(p) && !p.MistralResponses()
 }
 
 // prevDeltaLapse is how long a relay that answered a delta not as one is
@@ -331,8 +333,8 @@ func prevEchoed(res *http.Response, id string) bool {
 		for {
 			line, err := br.ReadBytes('\n')
 			if data, has := bytes.CutPrefix(bytes.TrimSpace(line), []byte("data:")); has {
-				if v := gjson.GetBytes(data, "type").String(); v != "codex.rate_limits" && v != "codex.response.metadata" {
-					ok = v == "response.created" && gjson.GetBytes(data, "response.previous_response_id").String() == id
+				if v := topGet(data, "type").String(); v != "codex.rate_limits" && v != "codex.response.metadata" {
+					ok = v == "response.created" && topGet(data, "response").Get("previous_response_id").String() == id
 					break
 				}
 			}
@@ -342,7 +344,7 @@ func prevEchoed(res *http.Response, id string) bool {
 		}
 	} else {
 		b, err := io.ReadAll(br)
-		ok = err == nil && int64(len(b)) < limit && gjson.GetBytes(b, "previous_response_id").String() == id
+		ok = err == nil && int64(len(b)) < limit && topGet(b, "previous_response_id").String() == id
 	}
 	rest := res.Body
 	res.Body = struct {
@@ -584,6 +586,9 @@ func prevReply(ctype string, reply []byte) (id string, output []json.RawMessage,
 	if strings.Contains(ctype, "event-stream") || bytes.HasPrefix(reply, []byte("event:")) || bytes.HasPrefix(reply, []byte("data:")) {
 		items := map[int]json.RawMessage{}
 		readSSE(bytes.NewReader(reply), func(event, data string) error {
+			if !prevEventKept(event, data) {
+				return nil
+			}
 			var e struct {
 				Type        string          `json:"type"`
 				Response    json.RawMessage `json:"response"`
@@ -623,6 +628,19 @@ func prevReply(ctype string, reply []byte) (id string, output []json.RawMessage,
 		return "", nil, false
 	}
 	return r.ID, r.Output, true
+}
+
+// prevEventKept is whether an event of a streamed reply may be one
+// prevReply keeps: an item done or the reply's end, by its name or its
+// type. Every delta was decoded to be dropped, thousands in a long reply.
+// A type written with \u escapes is decoded to be sure.
+func prevEventKept(event, data string) bool {
+	switch event {
+	case "response.output_item.done", "response.completed", "response.incomplete":
+		return true
+	}
+	return strings.Contains(data, "response.output_item.done") || strings.Contains(data, "response.completed") ||
+		strings.Contains(data, "response.incomplete") || strings.Contains(data, `\u`)
 }
 
 // prevDelta is body, a Responses request magpie gave its conversation
@@ -738,7 +756,7 @@ func prevElsewhere(r *http.Request, p provider.Provider, body []byte, force bool
 		var typ string
 		json.Unmarshal(it["type"], &typ)
 		switch {
-		case typ == "reasoning" && gjson.GetBytes(raw, "encrypted_content").String() == "":
+		case typ == "reasoning" && topGet(raw, "encrypted_content").String() == "":
 			changed = true
 			continue
 		case typ == "reasoning" || idOptional[typ]:
@@ -773,6 +791,6 @@ func prevElsewhere(r *http.Request, p provider.Provider, body []byte, force bool
 
 // storeOff is whether a Responses body says store false.
 func storeOff(body []byte) bool {
-	v := gjson.GetBytes(body, "store")
+	v := topGet(body, "store")
 	return v.Exists() && v.Type == gjson.False
 }

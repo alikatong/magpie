@@ -156,8 +156,14 @@ func newerInFamily(a, b Model, fa, fb Family) bool {
 }
 
 // BestInFamily is ms with only the newest model of each family left
-// (FamilyOf, newerInFamily), in the order ms has them. A family's first
-// listed wins a tie.
+// (FamilyOf, newerInFamily), each in the place its family's first listed
+// has in ms: a newer one listed later takes the old one's place. A
+// family's first listed wins a tie.
+//
+// The place is the family's, not the newest's own, as a list that adds
+// its new models at the end (OpenCode Go's put glm-5.4 and minimax-m4
+// last, #9871) would have the newest of a family fall past the first 24
+// served while its family's older ones held a place near the top.
 func BestInFamily(ms []Model) []Model {
 	fams := make([]Family, len(ms))
 	best := map[string]int{}
@@ -169,10 +175,32 @@ func BestInFamily(ms []Model) []Model {
 		}
 	}
 	out := make([]Model, 0, len(best))
-	for i, m := range ms {
-		if best[fams[i].Name] == i {
-			out = append(out, m)
+	placed := make(map[string]bool, len(best))
+	for i := range ms {
+		if name := fams[i].Name; !placed[name] {
+			placed[name] = true
+			out = append(out, ms[best[name]])
 		}
 	}
 	return out
 }
+
+// NamedFree says one of names says free as a word of its own (OpenRouter's
+// "deepseek/deepseek-r1:free", "openrouter/free", OpenCode Zen's
+// "-free" ones), not inside another ("freedom"): what the editor's FREE
+// badge reads off a name (namedFree in app.js), in any case.
+func NamedFree(names ...string) bool {
+	for _, n := range names {
+		for i := 0; i+4 <= len(n); i++ {
+			if !strings.EqualFold(n[i:i+4], "free") {
+				continue
+			}
+			if (i == 0 || !asciiLetter(n[i-1])) && (i+4 == len(n) || !asciiLetter(n[i+4])) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func asciiLetter(c byte) bool { return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' }

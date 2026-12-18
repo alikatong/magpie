@@ -88,6 +88,8 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         const errors = [];
         page.on("pageerror", (e) => errors.push(e.message));
         await page.route("**/*", serve(lang, web));
+        // the groups magpie found shown, not folded under the user's (group-pin-found.test.cjs)
+        await page.addInitScript(() => localStorage.setItem("magpie.routingFoundOpen", "1"));
         await page.goto("http://magpie.test/?view=routing");
         await page.locator(".rt-reqs > *").first().waitFor({ state: "attached", timeout: boot });
         await page.locator(".rt-group", { hasText: "Mine" }).waitFor({ state: "attached", timeout: boot });
@@ -140,9 +142,10 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         assert.equal(await head.locator("select").count(), 0, "no native select");
         const fb = await fresh.boundingBox();
         assert(fb && fb.x >= 0 && fb.x + fb.width <= width && fb.y >= 0 && fb.y + fb.height <= 700, "New group in sight on arrival");
-        // the list right under the toolbar, Settings under the list
+        // the list right under the toolbar (what the groups saved may sit
+        // between them, routing-saved.test.cjs), Settings under the list
         const order = await page.evaluate(() => {
-          const s = document.querySelector("#view-groups .rt-gsec"), kids = [...s.children];
+          const s = document.querySelector("#view-groups .rt-gsec"), kids = [...s.children].filter((k) => !k.matches(".sv-hero"));
           const at = (q) => kids.findIndex((k) => k.matches(q));
           return [at(".row-head"), at(".rt-groups"), at(".rt-gset-head"), at(".rt-gset")];
         });
@@ -180,6 +183,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
     const errors = [];
     page.on("pageerror", (e) => errors.push(e.message));
     await page.route("**/*", serve("en", false));
+    await page.addInitScript(() => localStorage.setItem("magpie.routingFoundOpen", "1"));
     await page.goto("http://magpie.test/?view=routing");
     await page.locator(".rt-group", { hasText: "Mine" }).waitFor({ state: "attached", timeout: boot });
     const go = page.locator('#view-routing .rt-go[data-go="group:mine"]').first();
@@ -192,6 +196,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
     const rb = await row.boundingBox();
     assert(rb.y >= 0 && rb.y + rb.height <= 700, "its row in sight");
     // the window opened on a new group of a model: the groups page
+    await page.addInitScript(() => localStorage.setItem("magpie.routingFoundOpen", "1"));
     await page.goto("http://magpie.test/?view=groups&newgroup=a%2Fn");
     await page.locator("#view-groups .rt-gedit").first().waitFor({ timeout: boot });
     assert.equal(await page.locator("#view-groups").isVisible(), true);
@@ -226,6 +231,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         if (at === "/api/usage/quotas") return r.fulfill({ json: [] });
         return base(r);
       });
+      await page.addInitScript(() => localStorage.setItem("magpie.routingFoundOpen", "1"));
       await page.goto("http://magpie.test/?view=groups");
       const row = page.locator('#view-groups .rt-group[data-id="mine"]');
       await row.waitFor({ timeout: boot });
@@ -242,6 +248,15 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       await name.focus();
       await page.keyboard.type("Opus and more");
       const typed = await name.inputValue();
+      // measured once the view is at rest: the browser's scroll to the
+      // field races the Edit click's hold (app.js hold), which puts a view
+      // clicked at its top back there a frame later, so a measure taken at
+      // once was sometimes the scroll and sometimes the top (#6803)
+      await page.locator("#view-groups").evaluate((v) => new Promise((done) => {
+        let last = v.scrollTop, still = 0;
+        const look = () => { if (v.scrollTop === last && ++still >= 10) return done(); if (v.scrollTop !== last) { last = v.scrollTop; still = 0; } requestAnimationFrame(look); };
+        requestAnimationFrame(look);
+      }));
       const top = async () => (await name.boundingBox()).y;
       const before = await top(), scrolled = await page.locator("#view-groups").evaluate((v) => v.scrollTop);
       // new quotas twice, each a tick's redraw were the editor not open

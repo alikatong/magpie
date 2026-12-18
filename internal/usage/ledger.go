@@ -208,7 +208,7 @@ func (f Filter) keepsRecord(r *Record, codexIdentity bool, subagent, parentAgent
 	if f.RouteID != 0 && r.RouteID != f.RouteID {
 		return false
 	}
-	if f.Model != "" && r.Model != f.Model && !sameGroupModel(r.Model, f.Model) {
+	if f.Model != "" && !strings.EqualFold(r.Model, f.Model) && !sameGroupModel(r.Model, f.Model) {
 		return false
 	}
 	if f.Agent != "" && ReportedAs(r.Agent) != f.Agent {
@@ -447,7 +447,7 @@ func gatewayMatchesDetails(recs []Record, logs []sessions.Call) (map[int]bool, m
 		responsePairs[rowRef{gateway, record}] = rowRef{local, call}
 	}
 	matched := map[int]bool{}
-	for ref := range matchedBlocks([]*rowChunk{gateway}, []*rowChunk{local}, deduplicate, responsePairs, time.Time{}, false).all() {
+	for ref := range matchedBlocks([]*rowChunk{gateway}, []*rowChunk{local}, deduplicate, withMessagePairs([]*rowChunk{gateway}, []*rowChunk{local}, deduplicate, responsePairs), time.Time{}, false).all() {
 		matched[ref.Index] = true
 	}
 	for index := range duplicates {
@@ -497,8 +497,8 @@ func ledgerMatched(since, until time.Time, f Filter, recs []Record, logs []sessi
 		if !f.keepsRow(&row) {
 			return
 		}
-		if pr != nil && r.Input+r.Output > 0 {
-			row.Cost, row.Priced = r.CostAt(*pr), true
+		if r.pricedBy(pr) {
+			row.Cost, row.Priced = r.costBy(pr), true
 		}
 		row.Agent, row.Client = reportedAs(r.Agent)
 		if !r.IsRejected() {
@@ -561,7 +561,8 @@ func ledgerMatched(since, until time.Time, f Filter, recs []Record, logs []sessi
 // over for the call's own cost.
 var ownPrice catalog.Price
 
-// Pricer uses the same effective price as the model CLI and session totals:
+// pricerWithWindows returns the effective price and its windows using the
+// same lookup as the model CLI and session totals:
 // explicit provider/model or provider-wide prices (including zero), then the
 // provider catalog, then the maker catalog. Settings are read once per query.
 //
@@ -587,7 +588,7 @@ var ownPrice catalog.Price
 // nothing (#4278). A call Kimi Code made on its own sign-in
 // ("kimi-code/k3-256k") is priced as one to the user's Kimi Code
 // membership (provider.KimiCodeSessionPrice, #3331).
-func Pricer() func(Record) *catalog.Price {
+func pricerWithWindows() func(Record) (*catalog.Price, []provider.RateWindow) {
 	// each price with the rate windows the same read of the prices saw
 	// for it: the windows are held once (BasePriceIn), each record's rate
 	// read at its own time (provider.RateAt), so a window that opens
@@ -599,12 +600,13 @@ func Pricer() func(Record) *catalog.Price {
 		price   *catalog.Price
 		windows []provider.RateWindow
 	}
-	prices := map[[8]string]priced{}
+	prices := map[[9]string]priced{}
 	s := settings.Load()
 	wires := s.Wires()
-	return func(r Record) *catalog.Price {
+	endpointOf := provider.EndpointRater()
+	priceAndWindows := func(r Record) (*catalog.Price, []provider.RateWindow) {
 		if r.OwnCost != nil {
-			return &ownPrice // CostAt answers its own cost (#1874)
+			return &ownPrice, nil // CostAt answers its own cost (#1874)
 		}
 		served := strings.TrimSpace(r.Served)
 		if served == r.Model {
@@ -616,11 +618,14 @@ func Pricer() func(Record) *catalog.Price {
 		key := r.ProviderKeyID
 		tier := r.billedTier()
 		agy := r.Provider == UnknownProvider && agyLocal(r.Agent)
-		k := [8]string{id, r.Model, served, r.SessionProvider, r.Effort, key, r.tierKey(tier, served), strconv.FormatBool(agy)}
+		// and an API that bills at its own rate (@iXerol on X) its calls
+		// apart from the provider's other APIs'
+		ep := endpointOf(id, r.Endpoint)
+		k := [9]string{id, r.Model, served, r.SessionProvider, r.Effort, key, r.tierKey(tier, served), strconv.FormatBool(agy), ep}
 		if c, ok := prices[k]; ok {
-			return atWindow(c.price, c.windows, r.Time)
+			return c.price, c.windows
 		}
-		a := priceAsk{ID: id, Model: r.Model, Served: served, SessionProvider: r.SessionProvider, Effort: r.Effort, Key: key, Unknown: r.Provider == UnknownProvider, Agy: agy}
+		a := priceAsk{ID: id, Model: r.Model, Served: served, SessionProvider: r.SessionProvider, Effort: r.Effort, Key: key, Endpoint: ep, Unknown: r.Provider == UnknownProvider, Agy: agy}
 		pr, ws := basePriceIn(s, wires, a)
 		noteAsk(a.ask(), priceAnswer(pr, ws))
 		if pr == nil {
@@ -631,6 +636,16 @@ func Pricer() func(Record) *catalog.Price {
 			pr = tierPriced(pr, tier, r.Time, served, r.Model)
 		}
 		prices[k] = priced{pr, ws}
+		return pr, ws
+	}
+	return priceAndWindows
+}
+
+// Pricer returns the effective price for each record, with its rate window applied.
+func Pricer() func(Record) *catalog.Price {
+	price := pricerWithWindows()
+	return func(r Record) *catalog.Price {
+		pr, ws := price(r)
 		return atWindow(pr, ws, r.Time)
 	}
 }
@@ -702,7 +717,10 @@ func (r Record) billedTier() string {
 // is priced the same.
 type priceAsk struct {
 	ID, Model, Served, SessionProvider, Effort, Key string
-	Unknown                                         bool
+	// Endpoint is the API the call went out on when its provider gave
+	// that API a price rate of its own (provider.EndpointRater), else ""
+	Endpoint string
+	Unknown  bool
 	// Agy is a call of the agy CLI's or the Antigravity app's own session
 	// log, which Antigravity counts Gemini 4 Carbon and Argon at their
 	// original price for (provider.AgyPriced)
@@ -738,15 +756,15 @@ func basePriceIn(s settings.Settings, wires map[string]string, a priceAsk) (*cat
 		if v, ok, ws = provider.UserBasePriceIn(s, a.ID, a.Model); !ok {
 			// the model that ran is priced as itself, what the vendor
 			// billed; with none, the asked-for one's price stands
-			if v, ok, ws = provider.BaseKeyPriceIn(s, a.ID, a.Key, a.Served); !ok {
-				v, ok, ws = provider.BaseKeyPriceIn(s, a.ID, a.Key, a.Model)
+			if v, ok, ws = provider.BaseCallPriceIn(s, a.ID, a.Key, provider.Protocol(a.Endpoint), a.Served); !ok {
+				v, ok, ws = provider.BaseCallPriceIn(s, a.ID, a.Key, provider.Protocol(a.Endpoint), a.Model)
 			}
 		}
 	} else {
-		v, ok, ws = provider.BaseKeyPriceIn(s, a.ID, a.Key, a.Model)
+		v, ok, ws = provider.BaseCallPriceIn(s, a.ID, a.Key, provider.Protocol(a.Endpoint), a.Model)
 	}
 	if !ok && a.Served != "" {
-		v, ok, ws = provider.BaseKeyPriceIn(s, a.ID, a.Key, a.Served)
+		v, ok, ws = provider.BaseCallPriceIn(s, a.ID, a.Key, provider.Protocol(a.Endpoint), a.Served)
 	}
 	if ok {
 		pr = &v
@@ -885,18 +903,24 @@ func timeline(p Period, now, first time.Time) (since time.Time, bucket string, p
 	day := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location())
 	bucket, pts = "day", []Point{}
 	var n, hours int
-	// a rolling window ends now: an hour each of two days or less, else a
-	// day each from when it began (#2075)
+	// a rolling window ends now: clock hours (:00) through now's hour for two
+	// days or less, else calendar days from its first day (#2075). Call
+	// filtering still uses exact p.Since(now) = now-d.
 	if d := p.Last(); d > 0 {
 		since = now.Add(-d)
 		if d <= 48*time.Hour {
 			bucket = "hour"
-			for h := 0; h <= int(d.Hours()); h++ {
-				t := since.Add(time.Duration(h) * time.Hour)
+			floorHour := func(t time.Time) time.Time {
+				return t.Add(-time.Duration(t.Minute())*time.Minute - time.Duration(t.Second())*time.Second - time.Duration(t.Nanosecond()))
+			}
+			since = floorHour(since)
+			end := floorHour(now)
+			for t := since; !t.After(end); t = t.Add(time.Hour) {
 				pts = append(pts, Point{Label: hourLabel(t), Time: t})
 			}
 		} else {
-			n = int(d.Hours())/24 + 1
+			since = time.Date(since.Year(), since.Month(), since.Day(), 0, 0, 0, 0, since.Location())
+			n = calendarDays(since, day) + 1
 			for i := 0; i < n; i++ {
 				t := since.AddDate(0, 0, i)
 				pts = append(pts, Point{Label: t.Format("Jan 2"), Time: t})
@@ -1021,7 +1045,7 @@ func (t *Totals) addRow(r Row) {
 	switch {
 	case r.Priced:
 		t.Cost += r.Cost
-	case r.Input+r.Output > 0:
+	case r.billable():
 		t.Unpriced++
 	}
 }
@@ -1182,7 +1206,12 @@ func (f Filter) Without(d string) Filter {
 	case "model":
 		f.Model = ""
 	case "modelAt":
-		f.Model, f.Provider = "", ""
+		// A "Model · provider" pick sets both provider and model; a filter on
+		// provider alone (or model alone) still narrows this breakdown so
+		// filtering by one provider doesn't list every other provider beside it.
+		if f.Provider != "" && f.Model != "" {
+			f.Model, f.Provider = "", ""
+		}
 	case "callerKey":
 		f.CallerKey = ""
 	}
@@ -1201,7 +1230,7 @@ func (r *Row) key(by string) string {
 	case "agent":
 		return r.Agent
 	case "modelAt":
-		return ModelAtKey(r.Provider, r.Model)
+		return ModelAtKey(r.Provider, strings.ToLower(r.Model))
 	case "callerKey":
 		if r.CallerKeyID == "" {
 			return NoCallerKey
@@ -1213,7 +1242,7 @@ func (r *Row) key(by string) string {
 		}
 		return r.Computer
 	}
-	return r.Model
+	return strings.ToLower(r.Model)
 }
 
 // keyer is Row.key for many rows, made once for each provider and model:
@@ -1233,14 +1262,14 @@ func (m keyer) key(r *Row, by string) string {
 	if by != "modelAt" && by != "model" {
 		return r.key(by)
 	}
-	model := r.Model
-	if m.public != nil {
-		var ok bool
-		model, ok = m.models[r.Model]
-		if !ok {
-			model = m.public(r.Model)
-			m.models[r.Model] = model
+	model, ok := m.models[r.Model]
+	if !ok {
+		model = r.Model
+		if m.public != nil {
+			model = m.public(model)
 		}
+		model = strings.ToLower(model)
+		m.models[r.Model] = model
 	}
 	if by == "model" {
 		return model

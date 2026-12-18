@@ -15,7 +15,6 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
-	"github.com/tidwall/gjson"
 
 	"github.com/yetone/magpie/internal/access"
 	"github.com/yetone/magpie/internal/gwmw"
@@ -161,52 +160,57 @@ func (s *Server) realtime(w http.ResponseWriter, r *http.Request) {
 		writeError(w, provider.Chat, code, msg)
 		s.record(call)
 	}
+	// turnAway is refuse before any provider is dialled: magpie's own
+	turnAway := func(code int, msg string) {
+		call.refused = true
+		refuse(code, msg)
+	}
 	// a page of another origin (the library's check, made before anything
 	// is dialled): corsGuard let a page on this computer by, which a
 	// browser's WebSocket isn't held from by CORS
 	if !sameOriginSocket(r) {
-		refuse(http.StatusForbidden, "magpie opens a realtime session only for a client that isn't a web page, or a page at magpie's own address")
+		turnAway(http.StatusForbidden, "magpie opens a realtime session only for a client that isn't a web page, or a page at magpie's own address")
 		return
 	}
 	if s.realtimes.ending() {
-		refuse(http.StatusServiceUnavailable, "magpie is restarting")
+		turnAway(http.StatusServiceUnavailable, "magpie is restarting")
 		return
 	}
 	if asked == "" {
-		refuse(http.StatusBadRequest, "name the model: /v1/realtime?model=<provider>/<model> (qwen-token-plan/qwen-audio-3.0-realtime-plus, openai/gpt-realtime)")
+		turnAway(http.StatusBadRequest, "name the model: /v1/realtime?model=<provider>/<model> (qwen-token-plan/qwen-audio-3.0-realtime-plus, openai/gpt-realtime)")
 		return
 	}
 	if msg, off := idOff(asked); off {
-		refuse(http.StatusForbidden, msg)
+		turnAway(http.StatusForbidden, toldOff(r, asked, msg))
 		return
 	}
 	if _, _, isGroup := provider.FindGroup(asked); isGroup {
-		refuse(http.StatusBadRequest, "a realtime session goes to one model: name a model, not the routing group "+asked)
+		turnAway(http.StatusBadRequest, "a realtime session goes to one model: name a model, not the routing group "+asked)
 		return
 	}
-	p, model, code, msg := resolveRealtimeModel(asked)
+	p, model, code, msg := resolveRealtimeModel(r, asked)
 	if code != 0 {
-		refuse(code, msg)
+		turnAway(code, msg)
 		return
 	}
 	if msg, off := modelOff(p, model, asked); off {
-		refuse(http.StatusForbidden, msg)
+		turnAway(http.StatusForbidden, toldOff(r, asked, msg))
 		return
 	}
 	if keyWho, held := keyHolds(r); held && !modelAllowed(keyWho, p, model) {
 		st, msg := keyModelRefusal(w, keyWho, asked)
-		refuse(st, msg)
+		turnAway(st, msg)
 		return
 	}
 	tries, code, msg := s.onKeys(r, p, model, asked)
 	if code != 0 {
-		refuse(code, msg)
+		turnAway(code, msg)
 		return
 	}
 	if keyWho, held := accountHolds(r); held {
 		tries = slices.DeleteFunc(tries, func(c candidate) bool { return !accountAllowed(keyWho, c) })
 		if len(tries) == 0 {
-			refuse(http.StatusForbidden, keyAccountsError(keyWho, asked))
+			turnAway(http.StatusForbidden, keyAccountsError(keyWho, asked))
 			return
 		}
 	}
@@ -229,7 +233,7 @@ func (s *Server) realtime(w http.ResponseWriter, r *http.Request) {
 		if why != "" {
 			err = errors.New(why)
 		} else {
-			up, code, err = s.dialRealtime(ctx, r, try.p, u, offered)
+			up, code, err = s.dialRealtime(provider.WithModel(ctx, try.p.ID, try.model), r, try.p, u, offered)
 		}
 		if err == nil {
 			c = try
@@ -270,6 +274,8 @@ func (s *Server) realtime(w http.ResponseWriter, r *http.Request) {
 	if sp := up.Subprotocol(); sp != "" {
 		accept = []string{sp}
 	}
+	// Capture the interval before the upgrade lets the client proceed
+	keyCheck := realtimeKeyCheck
 	client, err := websocket.Accept(w, r, &websocket.AcceptOptions{Subprotocols: accept})
 	if err != nil {
 		up.Close(websocket.StatusGoingAway, "")
@@ -290,7 +296,7 @@ func (s *Server) realtime(w http.ResponseWriter, r *http.Request) {
 	// its limit is spent (keyLimited let it in while it had some left)
 	if keyWho := access.Caller(r.Context()); keyWho.KeyID != "" {
 		go func() {
-			t := time.NewTicker(realtimeKeyCheck)
+			t := time.NewTicker(keyCheck)
 			defer t.Stop()
 			for {
 				select {
@@ -363,15 +369,15 @@ func realtimeSubprotocols(h http.Header) []string {
 // resolveRealtimeModel finds the model's provider as a chat's is found;
 // a bare id no provider lists (the Token Plan's hosts list nothing) goes
 // to the one DashScope provider turned on, when there is one.
-func resolveRealtimeModel(asked string) (provider.Provider, string, int, string) {
+func resolveRealtimeModel(r *http.Request, asked string) (provider.Provider, string, int, string) {
 	if p, model, ok := provider.Resolve(asked); ok {
 		return p, model, 0, ""
 	}
-	if off, isOff := provider.SwitchedOff(asked); isOff {
+	if off, isOff := provider.SwitchedOff(asked); isOff && nameTold(r, asked) {
 		return provider.Provider{}, "", http.StatusNotFound, switchedOff(off, asked)
 	}
 	if strings.Contains(asked, "/") {
-		return provider.Provider{}, "", http.StatusNotFound, unknownModel(asked, "")
+		return provider.Provider{}, "", http.StatusNotFound, unknownModel(r, asked, "")
 	}
 	var found []provider.Provider
 	for _, p := range provider.All() {
@@ -383,11 +389,18 @@ func resolveRealtimeModel(asked string) (provider.Provider, string, int, string)
 	case 1:
 		return found[0], asked, 0, ""
 	case 0:
-		return provider.Provider{}, "", http.StatusNotFound, unknownModel(asked, "")
+		return provider.Provider{}, "", http.StatusNotFound, unknownModel(r, asked, "")
 	}
-	ids := make([]string, len(found))
-	for i, p := range found {
-		ids[i] = p.ID + "/" + asked
+	// the ones a gateway key held to some models may use alone are named
+	ids := make([]string, 0, len(found))
+	who, held := keyListHolds(r)
+	for _, p := range found {
+		if !held || modelListed(who, p, asked) {
+			ids = append(ids, p.ID+"/"+asked)
+		}
+	}
+	if len(ids) == 0 {
+		return provider.Provider{}, "", http.StatusNotFound, unknownModel(r, asked, "")
 	}
 	return provider.Provider{}, "", http.StatusNotFound, fmt.Sprintf("more than one provider may serve %s: name one, as %s", asked, strings.Join(ids, " or "))
 }
@@ -435,6 +448,10 @@ func (s *Server) dialRealtime(ctx context.Context, r *http.Request, p provider.P
 	if p.IsRemoteMagpie() {
 		req.Header.Set("User-Agent", "magpie/"+Version)
 		passOnCaller(dctx, req)
+		if err := passOnHold(dctx, req, p); err != nil {
+			cancel()
+			return nil, http.StatusForbidden, err
+		}
 	}
 	// OpenAI's beta Realtime API asks for its header
 	if v := r.Header.Get("OpenAI-Beta"); v != "" {
@@ -602,7 +619,7 @@ func (rs *realtimeSession) copy(ctx context.Context, from, to *websocket.Conn, f
 			return err
 		}
 		if typ == websocket.MessageText {
-			kind := gjson.GetBytes(b, "type").String()
+			kind := topGet(b, "type").String()
 			switch {
 			case audioFrame(kind):
 			case fromClient && rs.mask != nil:
@@ -628,10 +645,10 @@ func (rs *realtimeSession) heard(kind string, b []byte) {
 	switch kind {
 	case "error":
 		rs.mu.Lock()
-		rs.lastErr = gjson.GetBytes(b, "error.message").String()
+		rs.lastErr = topGet(b, "error").Get("message").String()
 		rs.mu.Unlock()
 	case "response.done":
-		u := gjson.GetBytes(b, "response.usage")
+		u := topGet(b, "response").Get("usage")
 		if !u.Exists() {
 			return
 		}
@@ -654,7 +671,7 @@ func (rs *realtimeSession) heard(kind string, b []byte) {
 		}
 		who := callerOf(rs.r)
 		status := http.StatusOK
-		if st := gjson.GetBytes(b, "response.status").String(); st == "failed" {
+		if st := topGet(b, "response").Get("status").String(); st == "failed" {
 			status = http.StatusBadGateway
 		}
 		appendUsage(rs.r, usage.Record{Operation: "realtime", Time: time.Now(), Agent: who.agent, Via: who.via, Provider: c.p.ID, Host: c.p.Where(), Model: c.model, Requested: rs.asked,

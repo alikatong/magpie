@@ -1,7 +1,9 @@
 package gateway
 
 import (
+	"bytes"
 	"encoding/json"
+	"slices"
 	"strings"
 
 	"github.com/tidwall/gjson"
@@ -34,9 +36,22 @@ import (
 //
 // Command Code's Provider API turns away a {role: "system"} message inside
 // messages at all, the empty one that only carries a turn's effort too:
-// "Invalid input at messages.1.role" (#1407). A provider that refuses one is
-// sent its system messages' text at the end of the top-level system, and an
-// empty one left out.
+// "Invalid input at messages.1.role" (#1407). Another relay takes a system
+// message with text but not that empty one: "messages.1: system content must
+// contain at least one block" (esc4u_official on X). A refusal that names a
+// message by its index, in any words, where that message as sent
+// (sentShapes) is a system one and no shape below explains it, marks system
+// messages refused; one naming a user or assistant message marks nothing. A
+// provider that refuses one is sent the text of those before the first
+// reply (Claude Code's environment) at the end of the top-level system,
+// those after it where they stood, and an empty one left out.
+//
+// Command Code's Anthropic endpoint refuses the top-level thinking field
+// with "Invalid input at thinking", naming no part of it: a display other
+// than summarized or omitted (Claude Code's "updates") goes first, and the
+// whole field only when that was not it. A provider that refuses one is
+// asked again without it, and sent it so from then on (shapeDisplayNew,
+// shapeThinking).
 //
 // Copilot's Messages API turns away auto mode's `safeguards` (automode.go)
 // on its Claude models: 400 "safeguards: Extra inputs are not permitted"
@@ -83,11 +98,36 @@ import (
 // defer_loading, so the model still sees what ToolSearch loaded
 // (withRefsAsText). A translated route (Chat, Responses, Gemini) already
 // carries them as that text (stringOrText).
+//
+// Command Code's Anthropic endpoint names no block at all: a tool_reference
+// in a tool_result is 400 "Invalid input at messages.72.content" (#7833,
+// kongk0ng, whose analysis this follows), with or without text beside it.
+// A refusal of messages.N.content is read against message N of the body as
+// sent (system messages moved to the top, deferred blocks left out): a
+// tool_result there holding a reference marks the references refused, and
+// a deferred block there (or a tool_definition in a tool_result, the newer
+// ToolSearch answer) marks the deferred blocks refused. A message N with
+// neither is over something else, and the 400 goes back as it came.
+//
+// An Anthropic endpoint that bridges to Gemini maps every system block,
+// a {role: "system"} message's too, onto Gemini's systemInstruction, which
+// holds text alone, and refuses any other block there in words that name
+// no message: "GenAI systemInstruction can only represent text system
+// blocks" (angin_Lv on X, two relays, Claude Code's advisor: a system
+// message of its instructions and a tool_addition naming advisor). A
+// refusal saying system blocks are text only, while a system message as
+// sent holds a deferred block, marks the deferred blocks refused
+// (withoutDeferredTools: a definition carried inline joins the tools, the
+// system text stays where it was); one holding another block marks system
+// messages refused, which go on top as their text alone (withSystemOnTop).
+// Such a bridge may answer with a 500 as well as a 400, so a 500 in those
+// words is read too (forward).
 
 // The refusals, remembered in unfit under the provider's id as betas are.
 const (
 	shapeDisplayNew = "shape:thinking.display=new" // a display other than summarized or omitted
 	shapeDisplay    = "shape:thinking.display"     // display at all
+	shapeThinking   = "shape:thinking"             // the top-level field itself
 	shapeTurnEffort = "shape:messages[].output_config"
 	shapeTurnSystem = "shape:messages[].role=system"
 	shapeSafeguards = "shape:safeguards"
@@ -99,17 +139,28 @@ const (
 var (
 	displayValueRefused = lazyre.New(`thinking\.(?:adaptive|enabled)\.display:? Input should be`)
 	displayRefused      = lazyre.New(`thinking\.(?:adaptive|enabled)\.display:? Extra inputs are not permitted`)
-	turnEffortRefused   = lazyre.New(`messages\.\d+\.output_config:? Extra inputs are not permitted|Mid-conversation reasoning effort \(configuration_update\) is not supported`)
-	turnRoleRefused     = lazyre.New(`messages\.(\d+)\.role\b`)
-	safeguardsRefused   = lazyre.New(`\bsafeguards:? Extra inputs are not permitted`)
-	deferredRefused     = lazyre.New("messages\\[\\d+\\]\\.content: unknown variant `(?:tool_addition|tool_removal|tool_definition|tool_reference)`")
-	refsOnlyRefused     = lazyre.New("missing field `content`")
+	// a refusal of the whole top-level field, naming none of it: Command
+	// Code's "Invalid input at thinking", over an adaptive display it
+	// doesn't know ("updates") or a field it takes in no shape
+	thinkingRefused    = lazyre.New(`\bInvalid input at thinking(?:$|[^.\[\w])`)
+	turnEffortRefused  = lazyre.New(`messages\.\d+\.output_config:? Extra inputs are not permitted|Mid-conversation reasoning effort \(configuration_update\) is not supported`)
+	turnRoleRefused    = lazyre.New(`messages\.(\d+)\.role\b`)
+	turnContentRefused = lazyre.New(`messages\.(\d+)\.content(?:$|[^.\[\w])`)
+	safeguardsRefused  = lazyre.New(`\bsafeguards:? Extra inputs are not permitted`)
+	deferredRefused    = lazyre.New("messages\\[\\d+\\]\\.content: unknown variant `(?:tool_addition|tool_removal|tool_definition|tool_reference)`")
+	refsOnlyRefused    = lazyre.New("missing field `content`")
 	// a refusal of tool_reference in words, not in a request echoed back
 	// (no brace between); refsRefused leaves out one that names it as what
 	// was expected (DeepSeek's "expected `tool_reference`" is about a
 	// tool_definition)
 	refsNamed    = lazyre.New(`(?i)\b(?:got|unknown|unsupported|not supported|invalid|unexpected|not allowed|not permitted|does ?n[o']t support|cannot|can't)\b[^\n{}]{0,40}\btool_reference\b|\btool_reference\b[^\n{}]{0,40}\b(?:not supported|unsupported|not allowed|not permitted|invalid)`)
 	refsExpected = lazyre.New("(?i)expected [`'\"\\\\]*tool_reference\\b")
+	// any refusal naming a message by its index: "messages.1: system content
+	// must contain at least one block", "messages[1].content…"
+	turnRefused = lazyre.New(`\bmessages(?:\.(\d+)|\[(\d+)\])`)
+	// system blocks refused as other than text, naming no block: "GenAI
+	// systemInstruction can only represent text system blocks"
+	systemTextOnly = lazyre.New(`(?i)\b(?:can only|must|only)\b[^\n{}]{0,40}\btext\b[^\n{}]{0,20}\bsystem\b|\bsystem\b[^\n{}]{0,60}\b(?:can only|must|only)\b[^\n{}]{0,40}\btext\b`)
 )
 
 // knownDisplay is a thinking.display every Anthropic endpoint has taken.
@@ -119,24 +170,41 @@ func knownDisplay(d string) bool { return d == "summarized" || d == "omitted" }
 // 400's; true when body has something to leave out on the next try.
 func (s *Server) refuseShapes(p provider.Provider, errBody, body []byte) bool {
 	fresh := false
+	named := false // a refusal one of the shapes below explains
 	mark := func(key string) {
+		named = true
 		if s.fits(p.ID, key, provider.Anthropic) {
 			s.markUnfit(p.ID, key, provider.Anthropic)
 			fresh = true
 		}
 	}
 	// the display as forwardOnce sends it: a budget turned adaptive asks one
-	if d := gjson.GetBytes(adaptiveThinking(body), "thinking.display"); d.Exists() {
+	if d := gjson.GetBytes(s.thinkingAsTaken(p, body), "thinking.display"); d.Exists() {
 		if displayRefused.Match(errBody) {
 			mark(shapeDisplay)
 		} else if displayValueRefused.Match(errBody) && !knownDisplay(d.String()) {
 			mark(shapeDisplayNew)
 		}
 	}
+	// the top-level field itself, named in no more words (Command Code's
+	// "Invalid input at thinking"): a display it doesn't know goes first,
+	// the rest of the field only when that was not it. A provider with a
+	// shape that explains the refusal (a display's own words, a turn's
+	// effort) keeps it.
+	if !named && thinkingRefused.Match(errBody) {
+		sent := s.withoutRefusedShapes(p, s.thinkingAsTaken(p, body))
+		if th := topGet(sent, "thinking"); th.Exists() {
+			if d := th.Get("display"); d.Exists() && !knownDisplay(d.String()) && s.fits(p.ID, shapeDisplayNew, provider.Anthropic) {
+				mark(shapeDisplayNew)
+			} else {
+				mark(shapeThinking)
+			}
+		}
+	}
 	if turnEffortRefused.Match(errBody) && hasTurnEffort(body) {
 		mark(shapeTurnEffort)
 	}
-	if safeguardsRefused.Match(errBody) && gjson.GetBytes(body, "safeguards").Exists() {
+	if safeguardsRefused.Match(errBody) && topGet(body, "safeguards").Exists() {
 		mark(shapeSafeguards)
 	}
 	if deferredRefused.Match(errBody) && hasDeferredTools(body) {
@@ -149,10 +217,7 @@ func (s *Server) refuseShapes(p provider.Provider, errBody, body []byte) bool {
 		// the references in a tool_result themselves; one a deferred
 		// block's refusal names, while such blocks are still sent, is
 		// that refusal's
-		sent := s.withoutRefusedShapes(p, body)
-		if deferredOutUpFront(p, provider.Anthropic, sent) {
-			sent = withoutDeferredTools(sent)
-		}
+		sent := s.sentShapes(p, body)
 		if hasResultRefs(sent) && !(deferredRefused.Match(errBody) && hasDeferredTools(sent)) {
 			mark(shapeRefs)
 		}
@@ -161,12 +226,110 @@ func (s *Server) refuseShapes(p provider.Provider, errBody, body []byte) bool {
 	// messages as they were sent; a refusal naming a user or assistant
 	// message is over something else
 	if m := turnRoleRefused.FindSubmatch(errBody); m != nil {
-		sent := s.withoutRefusedShapes(p, body)
-		if gjson.GetBytes(sent, "messages."+string(m[1])+".role").String() == "system" {
+		if gjson.GetBytes(s.sentShapes(p, body), "messages."+string(m[1])+".role").String() == "system" {
 			mark(shapeTurnSystem)
 		}
 	}
+	// a message's content refused as a whole, naming no block (Command
+	// Code, #7833): what of Claude Code's own blocks that message holds
+	// as sent. One naming a block in it ("messages.2.content.0: unexpected
+	// `tool_use_id`") is about that block.
+	if m := turnContentRefused.FindSubmatch(errBody); m != nil {
+		msg := gjson.GetBytes(s.sentShapes(p, body), "messages."+string(m[1]))
+		if msgRefs(msg) {
+			mark(shapeRefs)
+		}
+		if msgDeferred(msg) {
+			mark(shapeDeferred)
+		}
+	}
+	// a system block refused as other than text, in words naming no
+	// message (a Gemini bridge's "GenAI systemInstruction can only
+	// represent text system blocks"): what a system message as sent holds
+	if systemTextOnly.Match(errBody) {
+		deferred, other := systemBlocks(s.sentShapes(p, body))
+		if deferred {
+			mark(shapeDeferred)
+		} else if other {
+			mark(shapeTurnSystem)
+		}
+	}
+	// any other refusal naming a message that is a system one as sent, in
+	// whatever words ("messages.1: system content must contain at least one
+	// block", esc4u_official on X, over the empty one that carries a turn's
+	// effort): system messages go on top. One the shapes above explain
+	// (messages.1.output_config refused, a deferred block in it) is theirs,
+	// and one naming a user or assistant message is over something else.
+	if !named {
+		if m := turnRefused.FindSubmatch(errBody); m != nil {
+			i := string(m[1]) + string(m[2])
+			if gjson.GetBytes(s.sentShapes(p, body), "messages."+i+".role").String() == "system" {
+				mark(shapeTurnSystem)
+			}
+		}
+	}
 	return fresh
+}
+
+// sentShapes is body as forwardOnce sends p it, as far as the shapes go:
+// what p refused before left out, and the deferred blocks out up front
+// where they always are, so a refusal's message index counts the
+// messages p was sent.
+func (s *Server) sentShapes(p provider.Provider, body []byte) []byte {
+	sent := s.withoutRefusedShapes(p, body)
+	if deferredOutUpFront(p, provider.Anthropic, sent) {
+		sent = withoutDeferredTools(sent)
+	}
+	if declaresDeferred(p, provider.Anthropic) {
+		sent = withToolsDeclared(sent)
+	}
+	return sent
+}
+
+// systemBlocks says what of other than text body's system messages hold:
+// a deferred-tool block (deferred), or any other (other).
+func systemBlocks(body []byte) (deferred, other bool) {
+	if !bodyHas(body, `"system"`) {
+		return false, false
+	}
+	getIn(body, "messages").ForEach(func(_, m gjson.Result) bool {
+		if m.Get("role").String() != "system" {
+			return true
+		}
+		m.Get("content").ForEach(func(_, b gjson.Result) bool {
+			switch typ := b.Get("type").String(); {
+			case deferredBlock(typ):
+				deferred = true
+			case typ != "text":
+				other = true
+			}
+			return true
+		})
+		return true
+	})
+	return deferred, other
+}
+
+// msgRefs is a message with a tool_result holding a tool_reference.
+func msgRefs(m gjson.Result) bool {
+	found := false
+	m.Get("content").ForEach(func(_, b gjson.Result) bool {
+		found = b.Get("type").String() == "tool_result" && holdsRef(b.Get("content"))
+		return !found
+	})
+	return found
+}
+
+// msgDeferred is a message with a deferred-tool block, or a tool_result
+// holding a tool_definition (hasDeferredTools, for one message).
+func msgDeferred(m gjson.Result) bool {
+	found := false
+	m.Get("content").ForEach(func(_, b gjson.Result) bool {
+		found = deferredBlock(b.Get("type").String()) ||
+			b.Get("type").String() == "tool_result" && strings.Contains(b.Get("content").Raw, `"tool_definition"`)
+		return !found
+	})
+	return found
 }
 
 // withoutRefusedShapes is body as the provider takes it, leaving out what
@@ -184,13 +347,16 @@ func (s *Server) withoutRefusedShapes(p provider.Provider, body []byte) []byte {
 	if !s.fits(p.ID, shapeTurnSystem, provider.Anthropic) {
 		body = withSystemOnTop(body)
 	}
-	if !s.fits(p.ID, shapeSafeguards, provider.Anthropic) && gjson.GetBytes(body, "safeguards").Exists() {
+	if !s.fits(p.ID, shapeSafeguards, provider.Anthropic) && topGet(body, "safeguards").Exists() {
 		body = withoutFields(body, "safeguards")
+	}
+	if !s.fits(p.ID, shapeThinking, provider.Anthropic) {
+		body = withoutFields(body, "thinking")
 	}
 	if !bodyHas(body, `"display"`) && !bodyHas(body, `"output_config"`) {
 		return body
 	}
-	if d := gjson.GetBytes(body, "thinking.display"); d.Exists() {
+	if d := topGet(body, "thinking").Get("display"); d.Exists() {
 		all := !s.fits(p.ID, shapeDisplay, provider.Anthropic)
 		if all || !knownDisplay(d.String()) && !s.fits(p.ID, shapeDisplayNew, provider.Anthropic) {
 			body = withDisplay(body, all)
@@ -214,14 +380,21 @@ func (s *Server) withoutRefusedShapes(p provider.Provider, body []byte) []byte {
 // user's own fields for the provider go on after this, so a display they
 // put there themselves is sent.
 func withoutForeignDisplay(body []byte) []byte {
-	if !bodyHas(body, `"display"`) || !gjson.GetBytes(body, "thinking.display").Exists() {
+	if !bodyHas(body, `"display"`) || !topGet(body, "thinking").Get("display").Exists() {
 		return body
 	}
-	m := modelOf(body)
-	if _, _, ok := claudeVersionOf(m); ok || m == "" || strings.Contains(strings.ToLower(m), "claude") {
+	if !foreignDisplay(modelOf(body)) {
 		return body
 	}
 	return withDisplay(body, true)
+}
+
+// foreignDisplay says a body naming model m has its thinking.display
+// taken out (withoutForeignDisplay): m names no Claude, however a relay
+// spells it.
+func foreignDisplay(m string) bool {
+	_, _, claude := claudeVersionOf(m)
+	return !claude && m != "" && !strings.Contains(strings.ToLower(m), "claude")
 }
 
 // withDisplay is body with thinking.display left out, or (not all) only a
@@ -229,24 +402,33 @@ func withoutForeignDisplay(body []byte) []byte {
 // thinking still shown; "updates", or any other, left out, as Claude Code
 // itself sends it again.
 func withDisplay(body []byte, all bool) []byte {
-	var v struct {
-		Thinking map[string]any `json:"thinking"`
+	return rewriteTopMember(body, "thinking", func(raw []byte) ([]byte, bool) {
+		return thinkingDisplayCut(raw, all)
+	})
+}
+
+// thinkingDisplayCut is withDisplay's thinking for raw, the thinking
+// object as it came; false when it stays as it is.
+func thinkingDisplayCut(raw []byte, all bool) ([]byte, bool) {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	var t map[string]any
+	if dec.Decode(&t) != nil || t == nil {
+		return nil, false
 	}
-	if json.Unmarshal(body, &v) != nil || v.Thinking == nil {
-		return body
-	}
-	d, _ := v.Thinking["display"].(string)
+	d, _ := t["display"].(string)
 	switch {
 	case all:
-		delete(v.Thinking, "display")
+		delete(t, "display")
 	case knownDisplay(d):
-		return body
+		return nil, false
 	case d == "highlights":
-		v.Thinking["display"] = "summarized"
+		t["display"] = "summarized"
 	default:
-		delete(v.Thinking, "display")
+		delete(t, "display")
 	}
-	return withFields(body, map[string]any{"thinking": v.Thinking})
+	out, err := marshalPlain(t)
+	return out, err == nil
 }
 
 // hasTurnEffort is a request with an output_config on one of its messages.
@@ -288,7 +470,7 @@ func withoutTurnEffort(body []byte) []byte {
 			continue
 		}
 		delete(m, "output_config")
-		if r := gjson.GetBytes(raw, "role").String(); r == "system" && emptyContent(gjson.GetBytes(raw, "content")) {
+		if r := topGet(raw, "role").String(); r == "system" && emptyContent(topGet(raw, "content")) {
 			continue
 		}
 		b, err := marshalPlain(m)
@@ -300,10 +482,62 @@ func withoutTurnEffort(body []byte) []byte {
 	return withFields(body, map[string]any{"messages": out})
 }
 
-// withSystemOnTop is body with no system message inside messages: the text
-// of each goes, in order, at the end of the top-level system, and one with
-// none (a turn's effort alone) is left out. The other messages stay as they
+// withTurnEffortAs is body with every effort its messages' output_config
+// names (Claude Code's {role: "system"} message) set to level: a level
+// magpie asks in place of the agent's, which a turn's own effort would
+// otherwise win over, read after the request's (turnEffort) and by
+// Anthropic for that turn (#7389). The rest of each message goes as sent.
+func withTurnEffortAs(body []byte, level string) []byte {
+	if level == "" || !hasTurnEffort(body) {
+		return body
+	}
+	var v struct {
+		Messages []json.RawMessage `json:"messages"`
+	}
+	if json.Unmarshal(body, &v) != nil {
+		return body
+	}
+	want, _ := json.Marshal(level)
+	changed := false
+	for i, raw := range v.Messages {
+		if e := topGet(raw, "output_config").Get("effort"); !e.Exists() || e.String() == level {
+			continue
+		}
+		var m, oc map[string]json.RawMessage
+		if json.Unmarshal(raw, &m) != nil || json.Unmarshal(m["output_config"], &oc) != nil || oc == nil {
+			continue
+		}
+		oc["effort"] = want
+		b, err := marshalPlain(oc)
+		if err != nil {
+			return body
+		}
+		m["output_config"] = b
+		if b, err = marshalPlain(m); err != nil {
+			return body
+		}
+		v.Messages[i], changed = b, true
+	}
+	if !changed {
+		return body
+	}
+	return withFields(body, map[string]any{"messages": v.Messages})
+}
+
+// withSystemOnTop is body with no system message inside messages. The
+// text of each before the conversation's first reply (Claude Code's
+// environment) goes, in order, at the end of the top-level system; each
+// after it stays where it stood, as text of the user turn it follows in
+// <system-reminder> tags (a user message of its own when it follows none),
+// as responseInstructions says it on a translated route. One with no text
+// (a turn's effort alone) is left out. The other messages stay as they
 // were sent.
+//
+// Claude Code adds a notice after every result and prompt ("<total_tokens>N
+// tokens left</total_tokens>", its total-tokens countdown) and keeps it in
+// later turns. Moved to the top, each turn's new one changed the system, so
+// every turn wrote the whole conversation to the cache again (diufantu on
+// Discord: 0.9% cached, 222,282 of 222,285 with the notices taken out).
 func withSystemOnTop(body []byte) []byte {
 	if !bodyHas(body, `"system"`) {
 		return body
@@ -317,24 +551,41 @@ func withSystemOnTop(body []byte) []byte {
 	}
 	var moved []any // text blocks for the top-level system
 	out := make([]json.RawMessage, 0, len(v.Messages))
+	replied, found := false, false
 	for _, raw := range v.Messages {
-		if gjson.GetBytes(raw, "role").String() != "system" {
+		role := topGet(raw, "role").String()
+		if role == "assistant" {
+			replied = true
+		}
+		if role != "system" {
 			out = append(out, raw)
 			continue
 		}
-		c := gjson.GetBytes(raw, "content")
+		found = true
+		var texts []json.RawMessage // the message's text blocks, as sent
+		c := topGet(raw, "content")
 		switch {
 		case c.Type == gjson.String && c.String() != "":
-			moved = append(moved, map[string]any{"type": "text", "text": c.String()})
+			b, _ := marshalPlain(map[string]any{"type": "text", "text": c.String()})
+			texts = append(texts, b)
 		case c.IsArray():
 			for _, b := range c.Array() {
 				if b.Get("type").String() == "text" && b.Get("text").String() != "" {
-					moved = append(moved, json.RawMessage(b.Raw))
+					texts = append(texts, json.RawMessage(b.Raw))
 				}
 			}
 		}
+		if !replied {
+			for _, b := range texts {
+				moved = append(moved, b)
+			}
+			continue
+		}
+		if len(texts) > 0 {
+			out = withReminders(out, texts)
+		}
 	}
-	if len(out) == len(v.Messages) {
+	if !found {
 		return body
 	}
 	fields := map[string]any{"messages": out}
@@ -355,6 +606,50 @@ func withSystemOnTop(body []byte) []byte {
 		fields["system"] = append(top, moved...)
 	}
 	return withFields(body, fields)
+}
+
+// withReminders is msgs with a system message's text blocks said at its
+// end, each in <system-reminder> tags with its own cache mark: added to
+// the user message msgs ends with, else as a user message of their own.
+// Only that last message changes, and the next turn finds it the same,
+// since what follows it then is the model's reply.
+func withReminders(msgs []json.RawMessage, texts []json.RawMessage) []json.RawMessage {
+	add := make([]any, 0, len(texts))
+	for _, b := range texts {
+		block := map[string]any{"type": "text", "text": "<system-reminder>\n" + gjson.GetBytes(b, "text").String() + "\n</system-reminder>"}
+		if cc := gjson.GetBytes(b, "cache_control"); cc.Exists() {
+			block["cache_control"] = json.RawMessage(cc.Raw)
+		}
+		add = append(add, block)
+	}
+	n := len(msgs)
+	if n > 0 && topGet(msgs[n-1], "role").String() == "user" {
+		var m map[string]json.RawMessage
+		if json.Unmarshal(msgs[n-1], &m) == nil {
+			var content []any
+			c := gjson.ParseBytes(m["content"])
+			switch {
+			case c.Type == gjson.String:
+				if c.String() != "" {
+					content = append(content, map[string]any{"type": "text", "text": c.String()})
+				}
+			case c.IsArray():
+				for _, b := range c.Array() {
+					content = append(content, json.RawMessage(b.Raw))
+				}
+			}
+			if b, err := marshalPlain(append(content, add...)); err == nil {
+				m["content"] = b
+				if joined, err := marshalPlain(m); err == nil {
+					out := slices.Clone(msgs)
+					out[n-1] = joined
+					return out
+				}
+			}
+		}
+	}
+	b, _ := marshalPlain(map[string]any{"role": "user", "content": add})
+	return append(msgs, b)
 }
 
 // emptyContent is a message's content with nothing in it: missing, "", or
@@ -392,11 +687,7 @@ func hasDeferredTools(body []byte) bool {
 	}
 	found := false
 	getIn(body, "messages").ForEach(func(_, m gjson.Result) bool {
-		m.Get("content").ForEach(func(_, b gjson.Result) bool {
-			found = deferredBlock(b.Get("type").String()) ||
-				b.Get("type").String() == "tool_result" && strings.Contains(b.Get("content").Raw, `"tool_definition"`)
-			return !found
-		})
+		found = msgDeferred(m)
 		return !found
 	})
 	return found
@@ -423,12 +714,12 @@ func withoutDeferredTools(body []byte) []byte {
 	}
 	have := make(map[string]bool, len(v.Tools))
 	for _, tool := range v.Tools {
-		have[gjson.GetBytes(tool, "name").String()] = true
+		have[topGet(tool, "name").String()] = true
 	}
 	tools := v.Tools
 	out := make([]json.RawMessage, 0, len(v.Messages))
 	for _, raw := range v.Messages {
-		c := gjson.GetBytes(raw, "content")
+		c := topGet(raw, "content")
 		if !c.IsArray() {
 			out = append(out, raw)
 			continue
@@ -607,7 +898,7 @@ func withRefsSaid(body []byte) []byte {
 	}
 	out := make([]json.RawMessage, 0, len(v.Messages))
 	for _, raw := range v.Messages {
-		c := gjson.GetBytes(raw, "content")
+		c := topGet(raw, "content")
 		if !c.IsArray() {
 			out = append(out, raw)
 			continue
@@ -683,10 +974,7 @@ func hasResultRefs(body []byte) bool {
 	}
 	found := false
 	getIn(body, "messages").ForEach(func(_, m gjson.Result) bool {
-		m.Get("content").ForEach(func(_, b gjson.Result) bool {
-			found = b.Get("type").String() == "tool_result" && holdsRef(b.Get("content"))
-			return !found
-		})
+		found = msgRefs(m)
 		return !found
 	})
 	return found
@@ -724,7 +1012,7 @@ func withRefsAsText(body []byte) []byte {
 	named := map[string]bool{}
 	out := make([]json.RawMessage, 0, len(v.Messages))
 	for _, raw := range v.Messages {
-		c := gjson.GetBytes(raw, "content")
+		c := topGet(raw, "content")
 		if !c.IsArray() {
 			out = append(out, raw)
 			continue
@@ -793,7 +1081,7 @@ func withRefsAsText(body []byte) []byte {
 	toolsChanged := false
 	tools := make([]json.RawMessage, 0, len(v.Tools))
 	for _, t := range v.Tools {
-		if !named[gjson.GetBytes(t, "name").String()] || !gjson.GetBytes(t, "defer_loading").Exists() {
+		if !named[topGet(t, "name").String()] || !topGet(t, "defer_loading").Exists() {
 			tools = append(tools, t)
 			continue
 		}
@@ -813,6 +1101,74 @@ func withRefsAsText(body []byte) []byte {
 		fields["tools"] = tools
 	}
 	return withFields(body, fields)
+}
+
+// placeholderTool is the tool Claude Code keeps on the list while tool
+// search is on: "Reserved placeholder that keeps deferred tool loading
+// active; never call this tool.", marked defer_loading. Only an endpoint
+// that loads tools in place reads it so.
+const placeholderTool = "DeferredToolPlaceholder"
+
+// declaresDeferred is a provider sent Claude Code's deferred tools
+// declared (withToolsDeclared) on its Anthropic API: a plugin's whose
+// config hook doesn't say its upstream takes them in place (#7350). A
+// plugin speaks Messages to magpie whatever its vendor reads, and one
+// that writes the tools into its vendor's prompt (Devin's) is never
+// refused for them, so no refusal could teach magpie.
+func declaresDeferred(p provider.Provider, to provider.Protocol) bool {
+	return to == provider.Anthropic && p.IsPlugin() && !p.PluginTakesDeferred()
+}
+
+// withToolsDeclared is body with Claude Code's deferred tools declared, as
+// a translated route declares them: every tool on the list without
+// defer_loading, the placeholder left out, a definition carried inline (a
+// tool_addition's, a ToolSearch answer's) on the list, the deferred-tool
+// blocks out, and a tool_result's tool_reference as the text saying the
+// tool is loaded (toolLoadedText). Each tool a search loads changes the
+// list, as it does on a Chat route. A body with none is sent as it was.
+func withToolsDeclared(body []byte) []byte {
+	body = withRefsAsText(withoutDeferredTools(body))
+	if !bodyHas(body, `"defer_loading"`) && !bodyHas(body, `"`+placeholderTool+`"`) {
+		return body
+	}
+	var v struct {
+		Tools []json.RawMessage `json:"tools"`
+	}
+	if json.Unmarshal(body, &v) != nil || len(v.Tools) == 0 {
+		return body
+	}
+	tools := make([]json.RawMessage, 0, len(v.Tools))
+	changed := false
+	for _, t := range v.Tools {
+		if topGet(t, "name").String() == placeholderTool {
+			changed = true
+			continue
+		}
+		if !topGet(t, "defer_loading").Exists() {
+			tools = append(tools, t)
+			continue
+		}
+		var m map[string]json.RawMessage
+		if json.Unmarshal(t, &m) != nil {
+			return body
+		}
+		delete(m, "defer_loading")
+		nt, err := marshalPlain(m)
+		if err != nil {
+			return body
+		}
+		tools = append(tools, nt)
+		changed = true
+	}
+	if !changed {
+		return body
+	}
+	if len(tools) == 0 {
+		// only the placeholder was offered: no tools at all, and no
+		// tool_choice naming one
+		return withoutFields(body, "tools", "tool_choice")
+	}
+	return withFields(body, map[string]any{"tools": tools})
 }
 
 // deferredOutUpFront is a provider sent no deferred-tool block from the
